@@ -243,6 +243,55 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether the dispatches that trace are held back now (dropped, as before [`Ready`]): for
+/// `LARP_RT_HOLD_FRAMES` frames (60 on an AMD host, else 0) from the first one that traces,
+/// and again from the first after [`HOLD_GAP`] frames with none (a loading screen).
+///
+/// Ported from vodka-rdna (aa1e59c), which took it from port-gellhorn (gellhorn-050 387dc775):
+/// on an RX 7600 the device hung (DXGI_ERROR_DEVICE_HUNG) at the first frames that traced on
+/// entering the world, with an empty top level or nothing built as well, so dropping
+/// dispatches over unbuilt structures ([`drop_unbuilt`]) does not cover it.
+fn held() -> bool {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let n = hold_frames(std::env::var("LARP_RT_HOLD_FRAMES").ok().as_deref(), larp_shader::emit::host_is_amd());
+        if n > 0 {
+            tracing::info!(
+                frames = n,
+                "host ray tracing: the first frames that trace after a stretch without are held back \
+                 (LARP_RT_HOLD_FRAMES)"
+            );
+        }
+        n
+    });
+    if frames == 0 {
+        return false;
+    }
+    static START: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = crate::frame::current();
+    let last = LAST.swap(now, Ordering::Relaxed);
+    let (start, held) = hold_window(now, last, START.load(Ordering::Relaxed), frames);
+    START.store(start, Ordering::Relaxed);
+    held
+}
+
+/// Frames without a dispatch that traces after which [`held`] holds the next ones back again.
+const HOLD_GAP: u64 = 30;
+
+/// `LARP_RT_HOLD_FRAMES` (a number; anything else is the default: 60 on an AMD host, else 0).
+fn hold_frames(asked: Option<&str>, amd: bool) -> u64 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(if amd { 60 } else { 0 })
+}
+
+/// The hold window for a tracing dispatch at frame `now`, the last one having been at `last`
+/// (`u64::MAX` for none) and the window starting at `start`: the new start, and whether `now`
+/// is held back.
+fn hold_window(now: u64, last: u64, start: u64, frames: u64) -> (u64, bool) {
+    let start = if last == u64::MAX || now > last.saturating_add(HOLD_GAP) { now } else { start };
+    (start, now < start.saturating_add(frames))
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
@@ -2372,6 +2421,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
     let ready = made();
+    if ready.is_some() && held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -3266,7 +3319,7 @@ fn slot_owners(
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || held() {
         count(hash, P_DROPPED);
         return false;
     }
@@ -9263,5 +9316,61 @@ mod cpu_overhaul_tests {
                 .ok()?;
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::{HOLD_GAP, hold_frames, hold_window};
+
+    /// Runs `hold_window` over the frames that trace, returning which were held.
+    fn run(frames_tracing: impl IntoIterator<Item = u64>, n: u64) -> Vec<(u64, bool)> {
+        let (mut last, mut start) = (u64::MAX, 0);
+        frames_tracing
+            .into_iter()
+            .map(|now| {
+                let (s, held) = hold_window(now, last, start, n);
+                (start, last) = (s, now);
+                (now, held)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn first_tracing_frame_starts_and_holds_exactly_n() {
+        let r = run(100..200, 60);
+        assert!(r.iter().take(60).all(|&(_, h)| h));
+        assert!(r.iter().skip(60).all(|&(_, h)| !h));
+    }
+
+    #[test]
+    fn no_rehold_while_tracing_continues_or_short_gap() {
+        let frames = (0..100).chain(99 + HOLD_GAP..200 + HOLD_GAP);
+        let r = run(frames, 10);
+        assert_eq!(r.iter().filter(|&&(_, h)| h).count(), 10);
+    }
+
+    #[test]
+    fn reholds_after_gap() {
+        let frames = (0..100).chain(100 + HOLD_GAP..300);
+        let r = run(frames, 10);
+        let held: Vec<u64> = r.iter().filter(|&&(_, h)| h).map(|&(f, _)| f).collect();
+        let resumed = 100 + HOLD_GAP;
+        assert_eq!(held, (0..10).chain(resumed..resumed + 10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn zero_never_holds() {
+        assert!(run((0..50).chain(500..550), 0).iter().all(|&(_, h)| !h));
+    }
+
+    #[test]
+    fn env_parse() {
+        assert_eq!(hold_frames(None, true), 60);
+        assert_eq!(hold_frames(None, false), 0);
+        assert_eq!(hold_frames(Some("0"), true), 0);
+        assert_eq!(hold_frames(Some(" 120 "), false), 120);
+        assert_eq!(hold_frames(Some("garbage"), true), 60);
+        assert_eq!(hold_frames(Some("-5"), false), 0);
     }
 }
