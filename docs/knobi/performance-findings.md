@@ -496,6 +496,24 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   submit and render threads, audio (+2), DirectStorage.
 - **A/B without a rebuild (existing switches, now `profile.ps1 -ThinPriority above_normal` / `-ThinThreads 8`):**
   compare `thinagg.py` wait/queue per frame, `.local\perftools\p64.py <tag> t0 t1` (phase 64), FPS against `thin1`.
+- **Result (`thinB1.tracy` above_normal, log `20261216-225501`; `thinB2.tracy` 8 threads, log `20261216-225936`):**
+
+  | | A `thin1` (6, demand) | B1 above_normal | B2 8 threads |
+  |---|---|---|---|
+  | Submit thread in `thin::submitted` per frame | 8.5–9.5 ms | **1.5–2.8 ms** | 4–6 ms |
+  | Last list queued before a translator took it | 6–7.5 ms | **0.6–1.4 ms** | 3.2–4.4 ms |
+  | Phase 64 per frame | 1.18 ms | 0.47 ms | 1.02 ms |
+  | Title recording thread time (records phases) | 79.6 ms/frame | **88–93 ms/frame** | 66.5 (lighter area) |
+  | FPS (Tracy window) | 47.4 (80–150 s) | 47.6 (60–170 s) | 54.2 (40–80 s, short, ~6000 draws) |
+  | ms/frame fitted at 6000 / 7000 draws (log) | 20.9 / 21.3 | 18.6 / 20.9 | 18.8 / 21.1 |
+  | 1% low | 28.6 | 25.9 | 28.0 |
+
+  **B1 removes the submit-thread wait but takes the CPU from the title's recording threads: FPS the same, 1% lows
+  a bit worse** (the #2091 trade-off the `demand` default was made for). B2 halves the wait; its run was short and
+  in a lighter area, so its +FPS is not proven. **Reading: the CPU (6 cores / 12 threads) is close to full in the
+  frame; moving priority shifts the wait, it does not shorten the frame. The lever is less CPU work per frame**
+  (translation per call, title-side layer work), or proof otherwise from an elevated Tracy run (context switches,
+  CPU occupancy, call stacks of the `larp-list-*` threads). Defaults kept.
 
 ### I. Small ones
 
