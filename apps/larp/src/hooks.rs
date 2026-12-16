@@ -1265,22 +1265,46 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
+/// The render phases that only the title's render thread records, once a
+/// frame (`larp_game`'s names: "begin of the frame's draws", "end of the
+/// frame's draws"): for the recording-thread sampler, they bound the parts
+/// of the render thread's frame (`larp_gpu::recsample::render_phase`).
+const FRAME_DRAWS_BEGIN: u32 = 62;
+const FRAME_DRAWS_END: u32 = 64;
+
 /// Both serial and parallel recording go through here. Raise priority only
 /// for the call itself when requested, leaving deferred replay workers alone.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
-    if !larp_tracy::ON {
+    let sampled = larp_gpu::recsample::on();
+    if !larp_tracy::ON && !sampled {
         return record();
     }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
-    let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
-    let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = record();
-    larp_hle::cardzones::title_records(before);
+    let serial = match id {
+        FRAME_DRAWS_BEGIN => larp_gpu::recsample::Serial::Begin,
+        FRAME_DRAWS_END => larp_gpu::recsample::Serial::End,
+        _ => larp_gpu::recsample::Serial::Other,
+    };
+    if sampled {
+        larp_gpu::recsample::render_phase(serial, true);
+    }
+    let result = if larp_tracy::ON {
+        let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
+        let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
+        let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+        let result = record();
+        larp_hle::cardzones::title_records(before);
+        result
+    } else {
+        record()
+    };
+    if sampled {
+        larp_gpu::recsample::render_phase(serial, false);
+    }
     result
 }
 
@@ -1288,13 +1312,14 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority {
+    if !larp_tracy::ON && !priority && !larp_gpu::recsample::on() {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
+    PHASE_ID.store(phases.id, Ordering::Relaxed);
     if larp_tracy::ON {
         name_phases(phases);
     }

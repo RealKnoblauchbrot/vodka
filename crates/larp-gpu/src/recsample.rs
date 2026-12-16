@@ -20,9 +20,19 @@
 //!
 //! Nothing that can take a lock (allocation, the symbol engine) runs while
 //! a thread is stopped: the stopped thread could hold it.
+//!
+//! Two more of the title's threads are sampled in every round, not only in
+//! tasks (v3): its render thread, which records the frame's first and last
+//! render phases itself ([`render_phase`]) and waits between them, and its
+//! submit thread, the one that presents ([`submit_call`]). Their samples
+//! are sorted by the part of the frame the thread was in (render thread:
+//! between frames, phase 62, while workers run tasks, after them, phase 64)
+//! or by the call of the layer's it was inside (submit thread:
+//! `ExecuteCommandLists`, the present, a frame event wait, none), so the
+//! stretches where the render thread works alone can be told apart.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -56,14 +66,52 @@ const OURS: usize = 2;
 struct Slot {
     tid: AtomicUsize,
     busy: AtomicBool,
+    /// [`WORKER`], [`RENDER`] or [`SUBMIT`].
+    role: AtomicU8,
+    /// The part of the frame (render thread, `RENDER_PARTS`) or the call
+    /// (submit thread, `SUBMIT_PARTS`) the thread is in.
+    part: AtomicU8,
 }
 
-static SLOTS: [Slot; MOST] = [const { Slot { tid: AtomicUsize::new(0), busy: AtomicBool::new(false) } }; MOST];
+/// A recording thread: sampled only while it runs a phase task.
+const WORKER: u8 = 0;
+/// The title's render thread: sampled always, by part of the frame.
+const RENDER: u8 = 1;
+/// The title's submit thread: sampled always, by the call it is inside.
+const SUBMIT: u8 = 2;
+
+/// The render thread's parts of a frame, by `Slot::part`.
+const BETWEEN_FRAMES: u8 = 0;
+const IN_62: u8 = 1;
+const AFTER_62: u8 = 2;
+const IN_64: u8 = 3;
+const IN_OTHER: u8 = 4;
+/// Not stored: [`AFTER_62`] in a round in which no worker runs a task.
+const AFTER_62_NO_TASK: u8 = 5;
+const RENDER_PARTS: [&str; 6] = [
+    "between frames (after phase 64, before 62)",
+    "phase 62",
+    "after phase 62 while workers run tasks",
+    "phase 64",
+    "another serial phase",
+    "after phase 62 with no worker in a task",
+];
+
+/// The submit thread's calls, by `Slot::part`.
+const OUTSIDE: u8 = 0;
+const SUBMIT_PARTS: [&str; 4] =
+    ["outside the layer's calls", "inside ExecuteCommandLists", "inside the present", "inside a frame event wait"];
+
+static SLOTS: [Slot; MOST] = [const {
+    Slot { tid: AtomicUsize::new(0), busy: AtomicBool::new(false), role: AtomicU8::new(WORKER), part: AtomicU8::new(0) }
+}; MOST];
 static TITLE: OnceLock<(usize, usize)> = OnceLock::new();
 static STARTED: std::sync::Once = std::sync::Once::new();
 
 thread_local! {
     static MINE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The render thread's part before another serial phase began.
+    static BEFORE_OTHER: std::cell::Cell<u8> = const { std::cell::Cell::new(BETWEEN_FRAMES) };
 }
 
 /// Whether `LARP_SAMPLE_RECORDERS` asks for it.
@@ -100,23 +148,118 @@ pub fn busy(title_base: usize, running: bool) {
     if !on() {
         return;
     }
-    let slot = MINE.with(|m| {
-        if let Some(i) = m.get() {
-            return Some(i);
-        }
-        // SAFETY: plain query.
-        let tid = unsafe { GetCurrentThreadId() } as usize;
-        let i = SLOTS.iter().position(|s| s.tid.compare_exchange(0, tid, Relaxed, Relaxed).is_ok())?;
-        m.set(Some(i));
-        Some(i)
-    });
-    let Some(i) = slot else { return };
+    let Some(i) = mine().or_else(|| claim(WORKER)) else { return };
+    if SLOTS[i].role.load(Relaxed) != WORKER {
+        return;
+    }
     SLOTS[i].busy.store(running, Relaxed);
     STARTED.call_once(|| {
         let size = image_size(title_base);
         let _ = TITLE.set((title_base, if size == 0 { 0x0C00_0000 } else { size }));
         let _ = std::thread::Builder::new().name("larp-recsample".into()).spawn(run);
     });
+}
+
+/// The calling thread's slot, if it has one.
+fn mine() -> Option<usize> {
+    MINE.with(|m| m.get())
+}
+
+/// A free slot for the calling thread, as `role`.
+fn claim(role: u8) -> Option<usize> {
+    // SAFETY: plain query.
+    let tid = unsafe { GetCurrentThreadId() } as usize;
+    let i = SLOTS.iter().position(|s| s.tid.compare_exchange(0, tid, Relaxed, Relaxed).is_ok())?;
+    SLOTS[i].part.store(if role == SUBMIT { OUTSIDE } else { BETWEEN_FRAMES }, Relaxed);
+    SLOTS[i].role.store(role, Relaxed);
+    MINE.with(|m| m.set(Some(i)));
+    Some(i)
+}
+
+/// A serial render phase, as the caller tells them apart.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Serial {
+    /// The frame's first (`begin of the frame's draws`).
+    Begin,
+    /// The frame's last (`end of the frame's draws`).
+    End,
+    /// Any other.
+    Other,
+}
+
+/// The calling thread begins (`entering`) or ends a render phase `serial`.
+/// A thread that is no recording worker and records [`Serial::Begin`] or
+/// [`Serial::End`] is the title's render thread: from then on it is
+/// sampled in every round, by the part of the frame it is in.
+pub fn render_phase(serial: Serial, entering: bool) {
+    if !on() {
+        return;
+    }
+    let i = match mine() {
+        Some(i) => i,
+        None if serial != Serial::Other => match claim(RENDER) {
+            Some(i) => i,
+            None => return,
+        },
+        None => return,
+    };
+    let slot = &SLOTS[i];
+    if slot.role.load(Relaxed) != RENDER {
+        return;
+    }
+    let part = match (serial, entering) {
+        (Serial::Begin, true) => IN_62,
+        (Serial::Begin, false) => AFTER_62,
+        (Serial::End, true) => IN_64,
+        (Serial::End, false) => BETWEEN_FRAMES,
+        (Serial::Other, true) => {
+            BEFORE_OTHER.with(|b| b.set(slot.part.load(Relaxed)));
+            IN_OTHER
+        }
+        (Serial::Other, false) => BEFORE_OTHER.with(|b| b.get()),
+    };
+    slot.part.store(part, Relaxed);
+}
+
+/// A call of the title's into the layer that its submit thread makes.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SubmitCall {
+    Execute = 1,
+    Present = 2,
+    FrameWait = 3,
+}
+
+/// Until it goes, the submit thread is inside `SubmitCall` ([`submit_call`]).
+#[must_use]
+pub struct InCall(Option<(usize, u8)>);
+
+impl Drop for InCall {
+    fn drop(&mut self) {
+        if let Some((i, before)) = self.0 {
+            SLOTS[i].part.store(before, Relaxed);
+        }
+    }
+}
+
+/// The calling thread enters `what`. The thread that presents is the
+/// title's submit thread: from its first present on it is sampled in every
+/// round, by the call it is inside.
+pub fn submit_call(what: SubmitCall) -> InCall {
+    if !on() {
+        return InCall(None);
+    }
+    let i = match mine() {
+        Some(i) => i,
+        None if what == SubmitCall::Present => match claim(SUBMIT) {
+            Some(i) => i,
+            None => return InCall(None),
+        },
+        None => return InCall(None),
+    };
+    if SLOTS[i].role.load(Relaxed) != SUBMIT {
+        return InCall(None);
+    }
+    InCall(Some((i, SLOTS[i].part.swap(what as u8, Relaxed))))
 }
 
 fn run() {
@@ -165,11 +308,15 @@ fn run() {
     let mut names: HashMap<usize, (String, usize)> = HashMap::new();
     loop {
         std::thread::sleep(PERIOD);
+        let tasks_running = SLOTS
+            .iter()
+            .any(|s| s.tid.load(Relaxed) != 0 && s.role.load(Relaxed) == WORKER && s.busy.load(Relaxed));
         for (i, slot) in SLOTS.iter().enumerate() {
             let tid = slot.tid.load(Relaxed);
             if tid == 0 {
                 continue;
             }
+            let role = slot.role.load(Relaxed);
             if handles[i].is_null() {
                 // SAFETY: plain open of a live thread of this process.
                 handles[i] = unsafe {
@@ -179,10 +326,14 @@ fn run() {
                     continue;
                 }
             }
-            if !slot.busy.load(Relaxed) {
+            if role == WORKER && !slot.busy.load(Relaxed) {
                 idle += 1;
                 continue;
             }
+            let part = match slot.part.load(Relaxed) {
+                AFTER_62 if role == RENDER && !tasks_running => AFTER_62_NO_TASK,
+                part => part,
+            };
             let mut context: CONTEXT = unsafe { std::mem::zeroed() };
             context.ContextFlags = CONTEXT_CONTROL_AMD64;
             let mut copied = 0usize;
@@ -211,7 +362,7 @@ fn run() {
             match rip {
                 Some(rip) => {
                     let callers = callers(&stack[..copied / 8], (exe, exe_end), (title, title + title_size));
-                    samples.push(Sample { rip, callers });
+                    samples.push(Sample { rip, callers, role, part });
                 }
                 None => missed += 1,
             }
@@ -220,7 +371,11 @@ fn run() {
             continue;
         }
         last = Instant::now();
-        report(&samples, idle, missed, (exe, exe_end), (title, title + title_size), &mut modules, &mut names);
+        let of = |role: u8| samples.iter().filter(|s| s.role == role).copied().collect::<Vec<_>>();
+        let (exe_range, title_range) = ((exe, exe_end), (title, title + title_size));
+        report(&of(WORKER), idle, missed, exe_range, title_range, &mut modules, &mut names);
+        report_parts("render thread", &RENDER_PARTS, &of(RENDER), exe_range, title_range, &mut modules, &mut names);
+        report_parts("submit thread", &SUBMIT_PARTS, &of(SUBMIT), exe_range, title_range, &mut modules, &mut names);
         samples.clear();
         idle = 0;
         missed = 0;
@@ -229,10 +384,15 @@ fn run() {
 
 /// One sample: where the thread was, and (outside the title and
 /// vodka.exe) who called: up to [`OURS`] return addresses into vodka.exe,
-/// then one into the title (0 where none was found).
+/// then one into the title (0 where none was found); the thread's role and
+/// part of the frame.
+#[derive(Clone, Copy)]
 struct Sample {
     rip: usize,
     callers: [usize; OURS + 1],
+    /// The thread's role and part (`Slot`).
+    role: u8,
+    part: u8,
 }
 
 /// Whether the bytes before `at` end in a call instruction: `call rel32`,
@@ -346,7 +506,7 @@ fn report(
     let mut by_host_fn: HashMap<String, u64> = HashMap::new();
     let mut by_title: HashMap<usize, u64> = HashMap::new();
     let mut by_chain: HashMap<String, u64> = HashMap::new();
-    for &Sample { rip, callers } in samples {
+    for &Sample { rip, callers, .. } in samples {
         if (title.0..title.1).contains(&rip) {
             *by_module.entry("title".into()).or_default() += 1;
             *by_title.entry((rip - title.0) & !0xFF).or_default() += 1;
@@ -357,15 +517,7 @@ fn report(
             let module = module_of(rip, modules);
             let (function, _) = function_of(rip, names);
             let here = format!("{module}!{function}");
-            let mut chain = here.clone();
-            for &at in callers[..OURS].iter().filter(|&&at| at != 0) {
-                chain.push_str(" <- ");
-                chain.push_str(&function_of(at, names).0);
-            }
-            if callers[OURS] != 0 {
-                chain.push_str(&format!(" <- title+{:#x}", (callers[OURS] - title.0) & !0xFF));
-            }
-            *by_chain.entry(chain).or_default() += 1;
+            *by_chain.entry(chain(here.clone(), &callers, title, names)).or_default() += 1;
             *by_host_fn.entry(here).or_default() += 1;
             *by_module.entry(module).or_default() += 1;
         }
@@ -399,6 +551,98 @@ fn report(
         .join("; ");
     tracing::info!("recording threads sampled: title by 256-byte block: {hot}");
     larp_tracy::message!("recording threads: title {title_pct:.0}%, vodka.exe {vodka_pct:.0}%");
+}
+
+/// `here` followed by the callers found for it (`Sample::callers`).
+fn chain(here: String, callers: &[usize; OURS + 1], title: (usize, usize), names: &mut HashMap<usize, (String, usize)>) -> String {
+    let mut chain = here;
+    for &at in callers[..OURS].iter().filter(|&&at| at != 0) {
+        chain.push_str(" <- ");
+        chain.push_str(&function_of(at, names).0);
+    }
+    if callers[OURS] != 0 {
+        chain.push_str(&format!(" <- title+{:#x}", (callers[OURS] - title.0) & !0xFF));
+    }
+    chain
+}
+
+/// Where a sample was: the title's 256-byte block, a vodka.exe function, or
+/// a host module's function with its callers.
+fn place_of(
+    sample: &Sample,
+    exe: (usize, usize),
+    title: (usize, usize),
+    modules: &mut HashMap<usize, String>,
+    names: &mut HashMap<usize, (String, usize)>,
+) -> (String, String) {
+    let rip = sample.rip;
+    if (title.0..title.1).contains(&rip) {
+        ("title".into(), format!("title+{:#x}", (rip - title.0) & !0xFF))
+    } else if (exe.0..exe.1).contains(&rip) {
+        ("vodka.exe".into(), function_of(rip, names).0)
+    } else {
+        let module = module_of(rip, modules);
+        let here = format!("{module}!{}", function_of(rip, names).0);
+        (module, chain(here, &sample.callers, title, names))
+    }
+}
+
+/// The samples of the render or submit thread (`what`): their split by
+/// part (`parts`, by `Sample::part`), then for each part with at least 2%
+/// of them, by module and by place ([`place_of`]).
+fn report_parts(
+    what: &str,
+    parts: &[&str],
+    samples: &[Sample],
+    exe: (usize, usize),
+    title: (usize, usize),
+    modules: &mut HashMap<usize, String>,
+    names: &mut HashMap<usize, (String, usize)>,
+) {
+    if samples.is_empty() {
+        return;
+    }
+    let n = samples.len() as f64;
+    let mut counts = vec![0u64; parts.len()];
+    for s in samples {
+        if let Some(c) = counts.get_mut(usize::from(s.part)) {
+            *c += 1;
+        }
+    }
+    let split = parts
+        .iter()
+        .zip(&counts)
+        .filter(|(_, c)| **c > 0)
+        .map(|(part, c)| format!("{part} {:.1}%", 100.0 * *c as f64 / n))
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!("{what} sampled (LARP_SAMPLE_RECORDERS): {} samples; by part: {split}", samples.len());
+    larp_tracy::message!("{what}: {split}");
+    for (k, part) in parts.iter().enumerate() {
+        let of: Vec<&Sample> = samples.iter().filter(|s| usize::from(s.part) == k).collect();
+        if of.is_empty() || (of.len() as f64) < n * 0.02 {
+            continue;
+        }
+        let m = of.len() as f64;
+        let mut by_module: HashMap<String, u64> = HashMap::new();
+        let mut by_place: HashMap<String, u64> = HashMap::new();
+        for s in &of {
+            let (module, place) = place_of(s, exe, title, modules, names);
+            *by_module.entry(module).or_default() += 1;
+            *by_place.entry(place).or_default() += 1;
+        }
+        let sorted = |map: &HashMap<String, u64>, top: usize| {
+            let mut v: Vec<_> = map.iter().collect();
+            v.sort_by(|a, b| b.1.cmp(a.1));
+            v.into_iter().take(top).map(|(name, c)| format!("{name} {:.1}%", 100.0 * *c as f64 / m)).collect::<Vec<_>>().join("; ")
+        };
+        tracing::info!(
+            "{what}, {part} ({:.1}% of its samples): by module: {}; by place: {}",
+            100.0 * m / n,
+            sorted(&by_module, 6),
+            sorted(&by_place, 16)
+        );
+    }
 }
 
 #[cfg(test)]

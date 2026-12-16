@@ -245,6 +245,7 @@ pub(crate) extern "system" fn wait(
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
+    let _sampled = crate::recsample::submit_call(crate::recsample::SubmitCall::FrameWait);
     let (start, elapsed, interval, first, previous) = {
         let mut clock = clock();
         let now = Instant::now();
