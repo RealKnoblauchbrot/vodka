@@ -275,6 +275,7 @@ enum Console {
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    larp_gpu::knobi::set_commit(env!("KNOBI_COMMIT"));
     larp_core::logging::init();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
@@ -303,10 +304,13 @@ fn main() -> Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         build = std::hint::black_box(BUILD_ID),
-        "vodka build"
+        knobi = env!("KNOBI_COMMIT"),
+        "vodka build (KNOBI fork)"
     );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
+    larp_tracy::app_info(concat!("KNOBI ", env!("KNOBI_COMMIT")));
+    larp_tracy::message!("KNOBI {}", env!("KNOBI_COMMIT"));
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         larp_core::logging::flush();
         error.exit()

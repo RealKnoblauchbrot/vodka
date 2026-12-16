@@ -92,6 +92,7 @@ mod formatviews;
 mod halves;
 mod host;
 mod indirect;
+pub mod knobi;
 mod indprobe;
 pub mod list;
 #[cfg(feature = "diagnostics")]

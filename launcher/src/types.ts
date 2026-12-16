@@ -139,6 +139,8 @@ export interface Bootstrap {
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
   firstRun: boolean
   appVersion: string
+  /** KNOBI fork marker, `KNOBI <commit>`; official updates are off when set. */
+  knobi?: string
   systemLanguage: string | null
   config: Config
   configPath: string

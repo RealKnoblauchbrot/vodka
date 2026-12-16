@@ -385,6 +385,20 @@ pub fn __message(text: &str) {
     }
 }
 
+/// A line of the trace's application information (Tracy's "Trace
+/// information" window). Unlike [`message!`], kept until a profiler
+/// connects, so it reaches every capture of the run.
+#[inline(always)]
+pub fn app_info(text: &str) {
+    #[cfg(feature = "tracy")]
+    if tracy_client::Client::running().is_some() {
+        // SAFETY: a pointer and length of a live string; Tracy copies it.
+        unsafe { tracy_client::sys::___tracy_emit_message_appinfo(text.as_ptr().cast(), text.len()) };
+    }
+    #[cfg(not(feature = "tracy"))]
+    let _ = text;
+}
+
 /// Names this thread in the profiler (and, as Tracy does on Windows, in its
 /// description). For threads the layer starts.
 #[inline(always)]

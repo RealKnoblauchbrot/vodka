@@ -61,6 +61,9 @@ impl Launcher {
 
 type Reply<T> = std::result::Result<T, String>;
 
+/// KNOBI fork build: shows `KNOBI <commit>` and refuses official updates.
+pub(crate) const KNOBI_FORK: bool = true;
+
 fn reply<T>(result: Result<T>) -> Reply<T> {
     result.map_err(|error| format!("{error:#}"))
 }
@@ -71,6 +74,8 @@ struct Bootstrap {
     platform: platform::Capabilities,
     first_run: bool,
     app_version: String,
+    /// KNOBI fork marker, `KNOBI <commit>`.
+    knobi: &'static str,
     system_language: Option<String>,
     config: Config,
     config_path: PathBuf,
@@ -114,6 +119,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),
+        knobi: concat!("KNOBI ", env!("KNOBI_COMMIT")),
         system_language: config::system_language(),
         config,
         config_path,

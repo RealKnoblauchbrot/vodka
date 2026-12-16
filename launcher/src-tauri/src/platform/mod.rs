@@ -24,6 +24,13 @@ use tauri::{State, async_runtime};
 pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
 pub(crate) const UPDATES: bool = cfg!(windows);
 pub(crate) fn authorize_update() -> Reply<()> {
+    // KNOBI fork: official releases would replace this build.
+    if crate::KNOBI_FORK {
+        return Err(format!(
+            "KNOBI fork build ({}): official updates are off. Pull upstream into the fork and rebuild.",
+            env!("KNOBI_COMMIT")
+        ));
+    }
     if UPDATES {
         Ok(())
     } else {

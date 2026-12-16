@@ -36,7 +36,9 @@ function updateMenu(): string {
       aria-label="${tx('VODKA version')}"></button>
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
       <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
-      ${state.boot.platform?.updateMode === 'manual' ? `
+      ${state.boot.knobi ? `
+      <p class="knobi-mark"><bdi dir="ltr">${esc(state.boot.knobi)}</bdi></p>
+      <p>Fork build: official updates are off. Pull upstream into the fork and rebuild.</p>` : state.boot.platform?.updateMode === 'manual' ? `
       <p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>
       <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
@@ -50,14 +52,15 @@ function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
   const info = state.updateInfo
-  const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
+  const available = state.boot.platform?.updateMode !== 'manual' && !state.boot.knobi && info?.updateAvailable ? info : null
   const version = state.boot.appVersion
   const rail = el<HTMLButtonElement>('rail-update-btn')
   if (rail) {
     rail.disabled = state.updateInstalling
     rail.classList.toggle('has-update', !!available)
+    rail.classList.toggle('knobi', !!state.boot.knobi)
     const label = state.updateInstalling ? t('Updating…') : state.updateChecking ? t('Checking…')
-      : available ? t('Update v{0}', available.latestVersion) : t('Updates')
+      : available ? t('Update v{0}', available.latestVersion) : state.boot.knobi ?? t('Updates')
     rail.innerHTML = `<bdi dir="ltr" class="rail-update-ver">v${esc(version)}</bdi><span class="rail-update-label">${esc(label)}</span>
       ${available ? `<span class="compact-update">${icons.download}<bdi dir="ltr">v${esc(available.latestVersion)}</bdi></span>` : ''}`
     rail.title = `VODKA v${version} · ${available ? t('Update v{0}', available.latestVersion) : label}`
@@ -134,7 +137,7 @@ function showCheckResult(text: string, error = false, pending = false): void {
 }
 
 async function checkForUpdates(manual: boolean): Promise<void> {
-  if (state.boot?.platform?.updateMode === 'manual') return
+  if (state.boot?.platform?.updateMode === 'manual' || state.boot?.knobi) return
   if (state.updateChecking || state.updateInstalling || (!manual && state.updateInfo)) return
   state.updateChecking = true
   if (manual) showCheckResult(t('Checking…'), false, true)
@@ -161,7 +164,7 @@ function guardRepeat(event: KeyboardEvent): void {
 }
 
 function showUpdate(): void {
-  if (state.boot?.platform?.updateMode === 'manual') return
+  if (state.boot?.platform?.updateMode === 'manual' || state.boot?.knobi) return
   const info = state.updateInfo
   if (!info?.updateAvailable || state.updateChecking || updateBusy() || document.querySelector('dialog.version-picker')) return
   const dialog = document.createElement('dialog')

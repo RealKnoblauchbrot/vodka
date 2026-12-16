@@ -2564,6 +2564,14 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
   white-space: nowrap;
 }
 
+/* KNOBI fork marker. */
+.rail-update-btn.knobi .rail-update-label,
+.knobi-mark {
+  color: #ff8c00;
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
 .update-banner {
   display: flex;
   flex-direction: column;

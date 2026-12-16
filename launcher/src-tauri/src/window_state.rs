@@ -268,6 +268,7 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     let directory = webview_directory(base)?;
     let build = |visible| {
         tauri::WebviewWindowBuilder::from_config(app, config)?
+            .title(concat!("VODKA · KNOBI ", env!("KNOBI_COMMIT")))
             .data_directory(directory.clone())
             .visible(visible)
             .build()

@@ -39,6 +39,37 @@ fn main() {
     }
     replacements();
     build_id();
+    knobi();
+}
+
+/// KNOBI fork: embeds the checked-out commit as `KNOBI_COMMIT`
+/// (`<short hash>`, `+dirty` after it when tracked files differ from it;
+/// `unknown` without git), shown in the caption, the performance panel, the
+/// log and Tracy. Runs again when HEAD, the index or a branch moves, and when
+/// a source under `crates/`, `apps/` or `shaders/` changes (for `+dirty`).
+fn knobi() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    let commit = git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    println!("cargo:rustc-env=KNOBI_COMMIT={commit}{}", if dirty { "+dirty" } else { "" });
+    if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
+        for name in ["HEAD", "index", "packed-refs", "refs/heads"] {
+            println!("cargo:rerun-if-changed={}", Path::new(&dir).join(name).display());
+        }
+    }
+    for name in ["crates", "apps", "shaders"] {
+        println!("cargo:rerun-if-changed={}", root.join(name).display());
+    }
 }
 
 /// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit

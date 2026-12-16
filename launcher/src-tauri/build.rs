@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
 include!("../../crates/larp-gpu/src/retired_shaders.rs");
 
@@ -57,6 +57,34 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VODKA_SOURCE_COMMIT");
     let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
     println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
+    knobi();
     emit_shipped_shaders();
     tauri_build::build();
+}
+
+/// KNOBI fork: embeds the checked-out commit as `KNOBI_COMMIT`, as
+/// `apps/larp/build.rs` does (`<short hash>`, `+dirty`, or `unknown`).
+fn knobi() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    let commit = git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    println!("cargo:rustc-env=KNOBI_COMMIT={commit}{}", if dirty { "+dirty" } else { "" });
+    if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
+        for name in ["HEAD", "index", "packed-refs", "refs/heads"] {
+            println!("cargo:rerun-if-changed={}", Path::new(&dir).join(name).display());
+        }
+    }
+    for name in ["launcher/src", "launcher/src-tauri/src"] {
+        println!("cargo:rerun-if-changed={}", root.join(name).display());
+    }
 }
