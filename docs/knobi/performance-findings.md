@@ -448,16 +448,31 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   after phase 62 with no worker in a task / phase 64`, `submit thread sampled ...; by part: outside the layer's calls /
   inside ExecuteCommandLists / inside the present / inside a frame event wait`, then per part the modules and the top
   places (title block, vodka.exe function, or host function with callers).
-- **v4 (built, `ab87c74` on branch `sampler3`, not yet in `fork`; worktree `..\vodka-sampler3`, own `target\tracy`):**
-  the gap (~2.6 ms/frame) is a wait on `title+0x4e4ba00` that neither the submit thread nor the GPU releases.
-  `LARP_SAMPLE_RECORDERS=all` (`profile.ps1 -SampleAll`): every thread a title image starts registers in
-  `larp-hle` `title_start` (all start there, so start addresses cannot tell them apart); in the rounds with the render
-  thread between frames those threads and the idle recording threads are sampled too. Log lines every 10 s:
-  `gap between frames sampled ...: running in the gap's rounds: <thread> N%` (running = sample not in a host wait),
-  `... running in its last round before phase 62 (share of the gaps)` (the thread that ends the wait runs then), and
-  per busy thread `running in: <places>; waiting in: <places>`. Run:
-  `.\.local\profile.ps1 -Bin ..\vodka-sampler3\target\tracy -NoCardTimes -SampleAll`. Suspends many more threads
-  (possible audio crackle): shares only.
+- **v4 (`ab87c74`, run `foryou.tracy`, log `20261216-224812`):** every thread a title image starts registers in
+  `larp-hle` `title_start` (all 55 start there, at `title+0x2215ea0`, so start addresses cannot tell them apart);
+  v4 stopped them all in each round with the render thread between frames. **Gap attribution failed:** stopping a
+  waiting thread takes ~1 ms when every core is busy (it must run to stop), rounds stretched to 40–70 ms, so samples
+  fell outside the gap they were booked to (worker samples 10× fewer than v3). What holds regardless of timing:
+  - ~7 title job threads (idle in `NtWaitForSingleObject <- title+0x221c300` / `<- title+0x4da2800`, running title
+    code `+0x35a3d00…+0x35a4a00`) spend **35–50% of their running samples in the layer's heap feed**:
+    `heapfeed::written` (self 14–30%), `larp_read_in_place_avx2_at` (8–26%), `heap_events::written_back`/
+    `view_finished`. That is the copy of every range the title announces written (write-back) into upload memory,
+    on the title's own thread (`crates/larp-gpu/src/heapfeed.rs`, `apps/larp/src/heap_events.rs`; memory is not
+    write-combined, `xmem.rs` drops it). Candidate lever for "less CPU per frame" (lead K's conclusion).
+  - Thread running title `+0x5054xxx` (waits `+0x225100`); one thread in layer resource creation
+    (`pieces::create_buffer`, `pieces::State::meeting`, descriptor staging, `host::read_to`); two threads started in
+    a host module (`0x7ff9aec53e10`).
+  - The submit thread sorts heap-feed small writes (`heapfeed::flush_sharded_batch` + `sort_unstable` of
+    `ShardedSmallWrite`, ~15% of its running samples in that run).
+- **v4.1 (`98ed454`, cpu mode `cd95680`, branch `sampler3`, not yet in `fork`):** the CPU budget without stops. Every round it reads every
+  thread's cycle counter (`QueryThreadCycleTime`, all threads of the process, list renewed every second) and books
+  the growth to the render thread's part of the frame. Every 10 s: `CPU by thread (...)` (wall ms per frame by part,
+  CPU ms per frame, busy hardware threads overall and by part), `CPU by thread group ...` (role, description or
+  start module) and `CPU by thread ...` (top 32). `LARP_SAMPLE_RECORDERS=cpu` (`profile.ps1 -SampleCpu`) counts only
+  and stops no thread (phase 64 grows with the stopping sampler: 3.6 ms in `lockA` vs 1.2 in `thin1`); `=all`
+  (`-SampleAll`) also samples one title thread a round in turn (`sampled in turn ...` lines), backing off after a
+  slow stop. Parser: `.local\perfdata\frame-analysis\agg41.py <log>`. Run:
+  `.\.local\profile.ps1 -Bin ..\vodka-sampler3\target\tracy -NoCardTimes -NoProfiler -SampleCpu`.
 
 ### K. Submit-step latency (GPU waits for the layer's submit step) — **high value, medium risk**
 
