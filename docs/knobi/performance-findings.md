@@ -482,9 +482,20 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   the thread's samples) and translating queued lists inline (`draw::State::bind`, `stage_lists`, `read_in_place`,
   `watch` drop …). The submit thread is close to saturated, so **the translation tail of the frame's lists is the
   serial path** (frame ≥ ~19.5 ms → ≤ ~51 fps, matching the observed ceiling).
-- **Next measurement (no rebuild):** `profile.ps1 -ThinTraceMs 2` (`LARP_THIN_TRACE_MS`): per slow submission
-  closing/inline/waited µs, and the last list's chunk timeline with queue time, translate time and thread cycles
-  (cycles ≪ wall time = translators preempted, not slow).
+- **`thin1.tracy` (`b8b77e9`, `-ThinTraceMs 2`, no sampler; log `20261216-224124`; aggregation
+  `.local\perftools\thinagg.py <log>`):** city 80–150 s 21.1 ms/frame (~47 fps), phase 64 only 1.2 ms/frame (the
+  sampler inflates it: 3.6 in `lockA`). Per frame, submissions waiting ≥ 2 ms: ~2.4, **~8.5–9.5 ms/frame** in
+  `thin::submitted` (≈ 4.2 translating lists inline on the submit thread, ~7 lists; ≈ 4.6 sleeping on a translator).
+  **The last list of such a submission sat ~6.5–7.5 ms in the ready queue before any thread took it** (`queue_us`),
+  then ~6 ms translating (~26 chunks ≈ 10k words); during its chunks the translator ran at ~2.2 TSC cycles/ns,
+  i.e. about half the wall time on a CPU. So the tail is mostly **waiting for a free, running translator**, not the
+  translation itself.
+- **Why plausible:** translators run at NORMAL (`LARP_THIN_PRIORITY` default `demand`: +1 only while a blocked
+  submission owns them), the title's recording threads at ABOVE_NORMAL during tasks (`LARP_SUBRENDER_BOOST_PRIORITY`
+  default), 6 translators (`LARP_THIN_THREADS` default logical/2), 12 logical CPUs shared with 6 title workers, the
+  submit and render threads, audio (+2), DirectStorage.
+- **A/B without a rebuild (existing switches, now `profile.ps1 -ThinPriority above_normal` / `-ThinThreads 8`):**
+  compare `thinagg.py` wait/queue per frame, `.local\perftools\p64.py <tag> t0 t1` (phase 64), FPS against `thin1`.
 
 ### I. Small ones
 
