@@ -234,12 +234,37 @@ Per-frame split of the render thread's loop (Tracy: render thread = the one reco
   (the layer's submit step, before `submit: execute and signal`), 35% nothing submitted yet, ~22% frame event wait/present;
   `fix4` 50% / 45% / ~5% (= 12.7% and 11.3% of wall time). The submit step is the layer's serial work on one title thread:
   per list `steps of a list` (refreshes and copies of title memory), `small_send`, `submit: preludes`, host calls,
-  texture/pieces/object sends; ~7 ms/frame in `fix1` (of it ~49 `host list made`/frame, here, gone since `5baedb5`).
-  Every ms it holds a list is a ms the GPU may wait.
+  texture/pieces/object sends (of it ~49 `host list made`/frame in `fix1`, gone since `5baedb5`). Every ms it holds a
+  list is a ms the GPU may wait. (The submit zones do not nest: `execute_late: join the line` and the `submit: ...`
+  stages interrupt `the title's ExecuteCommandLists`, so the ~7 ms/frame once read off the ECL zone alone was too low:
+  in `lockA` ECL 8.1 + join 7.1 + stages ≈ 19 ms/frame, see the v3 results below.)
 - Wake chain after the GPU finishes a frame (`fix1`): fence thread wakes 0.16 ms, flights landed 0.24, render thread
   runs again 0.56 (median; p90 2.2).
-- **Blind spot:** tail + gap + phase 62 (~4.5–5 ms/frame) is the render thread alone, with no zones inside and not
-  covered by the v2 sampler (workers in tasks only). Sampler v3 (lead J) covers it.
+- **The render thread hardly works (sampler v3, lead J; `lockA`, log `20261216-220920`, 35k samples/thread, city
+  windows; Tracy `lockA` 110–180 s: frame 21.9, p62 0.7, window 13.2, tail 1.5, p64 3.8, gap 2.6 ms):**
+  - Gap (between frames): **98% waiting**, `NtWaitForSingleObject <- title+0x4e4ba00` 82%, `<- title+0x56a00` 15%.
+    Not released by the submit thread (phase 62 starts a median 2.0 ms after the submit thread's last call ends,
+    10.5 ms after the present) nor by the GPU; floor ~1.5 ms (p10). It waits for another title thread, most likely
+    the game's update thread. Unknown which: the samplers do not see it (lead J, next step).
+  - Phase 64: 88% the fence wait (`fence_wait_detour <- title+0x1f6500` 54%, `<- title+0x56a00` 24%), 9% another
+    `NtWaitForSingleObject <- title+0x56a00`, 3% `PeekMessage`.
+  - Worker window: 82% waiting for the workers (`NtWaitForSingleObject <- title+0x2a4500` 74%), ~17% work.
+  - After phase 62 with no worker in a task (dispatch + tail): 43% waits (`title+0x56a00` 24%,
+    `heap_events::phase_submitting` 5%), 33% title code (`+0x4dbf600`, `+0x4e3b000`, `+0x4dbe700`), 22% vodka.exe
+    (`larp_read_in_place_avx2_at` 12%).
+  - Phase 62: vodka.exe 60% (`larp_read_in_place_avx2_at` 44%, `detile` 4%), title 20%.
+  - So the render thread does only ~2–2.5 ms of its own work per frame; the rest of the chain is waits for the
+    workers, the GPU and (gap) another title thread.
+- **The title's submit thread is ~87% busy inside the layer** (v3): inside `ExecuteCommandLists` 86.8% of samples
+  (~19 ms of 21.9), frame event wait 6.0%, outside the layer's calls 5.5% (`title+0x56a00` wait), present 1.7%.
+  Inside ECL: ntdll 37% (mostly waits: `thin::Recording::wait_for_change` from `thin::submitted` 21% and from
+  `boost_if_epoch` 5.5% = **~5 ms/frame waiting for the translation of lists the title already submitted**;
+  `draw::State::bind` lock 2.8%), vodka.exe 41% (`draw::State::bind` 4.1%, `larp_read_in_place_avx2_at` 3.8%,
+  `watch` drop 3.0%, `State::stage_lists` 2.8%, `Host::submit` 2.1%, `promoted_table_view_slot` 1.9%: translation it
+  steals plus the submit step), AMD driver `amdxc64.dll` 11% (~2 ms/frame), win32u 5%, VCRUNTIME 4%, D3D12Core 3%.
+  ~12–13 ms/frame of real CPU work on one thread: **the next serial limit** once recording gets faster (lead K).
+  `lockB` (per-block table lock) gives the same split within 1 point.
+- v3 costs: it suspends 8 threads ~1000×/s; city ran ~46–47 fps vs ~49 in `fix2`. Use v3 runs for shares, not FPS.
 - Sampler aside (log `20261216-212410`): `ntdll!NtSetInformationThread` 1.5% of task time = the per-task priority
   boost/restore of the critical-path boost (`apps/larp/src/subrender.rs`, `boost_current_thread_priority`).
 
@@ -414,7 +439,10 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
 
 ### J. Render-thread and submit-thread sampler (v3) — **finds the 4.5–5 ms the render thread works alone**
 
-- **Status:** in progress on branch `sampler3` (worktree `..\vodka-sampler3`, own `target\tracy`). Same switch
+- **Status:** done, commit `882039b` on branch `sampler3` (worktree `..\vodka-sampler3`, own `target\tracy`; run with
+  `.\.local\profile.ps1 -Bin ..\vodka-sampler3\target\tracy -NoCardTimes -SampleRecorders`), not yet in `fork`.
+  First runs `lockA`/`lockB`: results in section 4.5 (render thread hardly works; gap = wait for another title
+  thread; submit thread ~87% busy in the layer). Same switch
   `LARP_SAMPLE_RECORDERS=1`: besides the workers in tasks, the render thread (registers at phase 62/64,
   `apps/larp/src/hooks.rs` `phase_invoke`) and the submit thread (registers at its first present; `queue.rs`
   execute/present, `frame.rs` frame event wait) are sampled every round. New log lines every 10 s:
@@ -422,14 +450,20 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   after phase 62 with no worker in a task / phase 64`, `submit thread sampled ...; by part: outside the layer's calls /
   inside ExecuteCommandLists / inside the present / inside a frame event wait`, then per part the modules and the top
   places (title block, vodka.exe function, or host function with callers).
-- **Then:** if the gap/tail is title code, look up those blocks; if it is waits, find what the render thread waits for
-  (update thread? submit thread? the title's job system?).
+- **Next (v4):** the gap (~2.6 ms/frame) is a wait on `title+0x4e4ba00` that neither the submit thread nor the GPU
+  releases. Sample every title thread (enumerate the process's threads, keep those whose start address lies in the
+  title), report each one's split by the render thread's part, so the thread busy during the gap shows (likely the
+  update thread: then its places tell what the frame waits for).
 
 ### K. Submit-step latency (GPU waits for the layer's submit step) — **high value, medium risk**
 
 - **Facts:** section 4.5: half of the GPU's idle time (`fix4`) falls while the title's submit thread is inside the layer's
   submit step. Work there per list: deferred steps (refreshes/copies of title memory), preludes, small sends,
   texture/pieces/object sends, host calls (`crates/larp-gpu/src/host.rs` `run_deferred`, `small_send`, `submit`).
+  v3 (section 4.5): the submit thread is ~87% busy inside ECL, ~19 ms/frame: ~5 ms waiting in `thin::submitted` for
+  translation of the lists just submitted (`crates/larp-gpu/src/list/thin.rs`), ~12–13 ms CPU work (inline translation
+  it steals, the submit step, ~2 ms AMD driver). Two halves: translation not finished at submit (translator threads
+  late or starved?) and the submit step itself.
 - **Ideas:** move per-list preparation that does not depend on submission order to the list's close (translator threads)
   so that the submit only sends; send the first lists of a submission before preparing the rest (`LARP_SEND_AS_PREPARED`
   exists: check what it already does, log line `send as prepared`); measure per-zone cost with the v3 sampler's submit-thread
