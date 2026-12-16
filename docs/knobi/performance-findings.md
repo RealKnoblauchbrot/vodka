@@ -8,9 +8,9 @@ Goal of the user: **60 stable real fps with good 1% lows**, as little upscaling 
 on the user's PC (below). Today: ~51–55 fps in the dense city through the launcher (release `651c9b6`), sometimes 60;
 ~52 fps with the Tracy build at `5baedb5` (profiler costs ~5–10 fps).
 
-See also the frame-structure analysis by a parallel session (memory note `frame-lockstep-findings`, scripts in
-`.local\perfdata\frame-analysis\`): the title runs CPU recording and GPU in lockstep (phase 64 = render thread waits
-for the GPU to finish the presented frame), so "GPU 74% busy" does not mean CPU-bound alone.
+**Read [section 4.5](#45-the-frame-as-one-chain-cpu-and-gpu-in-lockstep) first:** the title runs CPU recording and GPU in
+lockstep (phase 64 = render thread waits for the GPU to finish the frame it just presented), so "GPU 74% busy" does not
+mean CPU-bound, and both the recording chain and the GPU work per frame set the frame time.
 
 ---
 
@@ -204,6 +204,45 @@ Growth is broad: phase 21 paraboloid shadows +2.9 ms, phase 78 +2.8, **phase 30 
 Other threads: DirectStorage inflate 4.1 → 10.9 ms/frame, BVH builds 3.3 → 6.4 per frame, host list drops
 on the reaper 13 → 27 ms/frame, submission `execute_late: join the line` 5.5 → 7.8 ms/frame.
 
+### 4.5 The frame as one chain: CPU and GPU in lockstep
+
+Per-frame split of the render thread's loop (Tracy: render thread = the one recording phases 62/64; scripts in
+`.local\perfdata\frame-analysis\`, `frames.py`, `p64gpu.py`, `lockstep.py`, `idlesub.py`):
+
+| ms per frame (mean) | `fix2` city 45–120 s | `fix4` 130–190 s | `fix2` driving 160–200 s |
+|---|---|---|---|
+| Frame | 20.4 | 20.7 | 27.2 |
+| Phase 62 (render thread alone) | 0.6 | 0.7 | 0.8 |
+| Worker window (first to last task of the 6 workers; 75% packed) | 11.8 | 12.4 | 16.0 |
+| Tail: last worker task → phase 64 (render thread alone) | 1.7 | 1.6 | 2.2 |
+| **Phase 64: render thread waits for the GPU** | **3.8** | **3.7** | **5.4** |
+| Gap: phase 64 → next phase 62 (render thread alone) | 2.5 | 2.3 | 2.7 |
+
+- The 6 recording threads work only in the worker window: **idle ~42% of every frame**. That is why 5 or 8 threads
+  changed nothing (section 7). Inside the window the LPT packing is already tight: wave 1 (g-buffer phases, 78, 67, 19,
+  36…) ends ~5.5 ms after the first task, wave 2 (21 paraboloid shadows, 11, 1 lighting, 30 hud, 13/14/15) ~3.4 ms
+  later; no single phase gates the rest (78 is the longest task in ~1/3 of frames, ~7 ms).
+- **Phase 64 is a wait for the GPU** to finish the frame just presented: in ~68% of frames it is > 2 ms, and those end
+  0.24 ms (city) / 0.71 ms (driving) after the GPU finished `layer: the present's copy` (median). The title's present is
+  posted as the workers finish; at that moment the GPU still has ~5–6 ms of the frame queued (busy 92% of it).
+  So there is no CPU/GPU overlap across frames: frame ≈ recording chain + what the GPU has left + render thread alone.
+- GPU per frame: 14.5 ms busy + 5.9 idle (`fix2`), 15.5 + 5.2 (`fix4`). Frame time correlates with GPU busy/frame
+  (r = 0.43 `fix2`, 0.55 `fix4`) as much as with the CPU's phase 62 → present time (0.25 / 0.59): **both chains count.**
+  Even with instant recording, frame ≈ GPU work + ~3 ms of render-thread-alone time ≈ 17.5–18.5 ms. A stable 60 needs
+  ≲ 13 ms of GPU work per frame, or more overlap.
+- **GPU idle by what the title's submit thread does** (`idlesub.py`): `fix2` 37% inside `execute_late: join the line`
+  (the layer's submit step, before `submit: execute and signal`), 35% nothing submitted yet, ~22% frame event wait/present;
+  `fix4` 50% / 45% / ~5% (= 12.7% and 11.3% of wall time). The submit step is the layer's serial work on one title thread:
+  per list `steps of a list` (refreshes and copies of title memory), `small_send`, `submit: preludes`, host calls,
+  texture/pieces/object sends; ~7 ms/frame in `fix1` (of it ~49 `host list made`/frame, here, gone since `5baedb5`).
+  Every ms it holds a list is a ms the GPU may wait.
+- Wake chain after the GPU finishes a frame (`fix1`): fence thread wakes 0.16 ms, flights landed 0.24, render thread
+  runs again 0.56 (median; p90 2.2).
+- **Blind spot:** tail + gap + phase 62 (~4.5–5 ms/frame) is the render thread alone, with no zones inside and not
+  covered by the v2 sampler (workers in tasks only). Sampler v3 (lead J) covers it.
+- Sampler aside (log `20261216-212410`): `ntdll!NtSetInformationThread` 1.5% of task time = the per-task priority
+  boost/restore of the critical-path boost (`apps/larp/src/subrender.rs`, `boost_current_thread_priority`).
+
 ---
 
 ## 5. Where the GPU time goes
@@ -361,6 +400,33 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
 
 - GPU is ~15 ms of 16.7 at 60 fps. Options: settings (lead D), per-shader translator profiles for the top compute shaders
   (`LARP_SHADER_PROFILES`), checking GPU idle gaps between submissions (Tracy GPU rows + `submission` zones).
+- Because of the lockstep (section 4.5), GPU time saved should come off phase 64 almost 1:1. Cheap check of that model:
+  one run with FSR Balanced (or one GPU-heavy setting lower) at the same spot; phase 64 should shrink by about the GPU
+  ms saved, and FPS rise, although recording does not change.
+
+### J. Render-thread and submit-thread sampler (v3) — **finds the 4.5–5 ms the render thread works alone**
+
+- **Status:** in progress on branch `sampler3` (worktree `..\vodka-sampler3`, own `target\tracy`). Same switch
+  `LARP_SAMPLE_RECORDERS=1`: besides the workers in tasks, the render thread (registers at phase 62/64,
+  `apps/larp/src/hooks.rs` `phase_invoke`) and the submit thread (registers at its first present; `queue.rs`
+  execute/present, `frame.rs` frame event wait) are sampled every round. New log lines every 10 s:
+  `render thread sampled ...; by part: between frames / phase 62 / after phase 62 while workers run tasks /
+  after phase 62 with no worker in a task / phase 64`, `submit thread sampled ...; by part: outside the layer's calls /
+  inside ExecuteCommandLists / inside the present / inside a frame event wait`, then per part the modules and the top
+  places (title block, vodka.exe function, or host function with callers).
+- **Then:** if the gap/tail is title code, look up those blocks; if it is waits, find what the render thread waits for
+  (update thread? submit thread? the title's job system?).
+
+### K. Submit-step latency (GPU waits for the layer's submit step) — **high value, medium risk**
+
+- **Facts:** section 4.5: half of the GPU's idle time (`fix4`) falls while the title's submit thread is inside the layer's
+  submit step. Work there per list: deferred steps (refreshes/copies of title memory), preludes, small sends,
+  texture/pieces/object sends, host calls (`crates/larp-gpu/src/host.rs` `run_deferred`, `small_send`, `submit`).
+- **Ideas:** move per-list preparation that does not depend on submission order to the list's close (translator threads)
+  so that the submit only sends; send the first lists of a submission before preparing the rest (`LARP_SEND_AS_PREPARED`
+  exists: check what it already does, log line `send as prepared`); measure per-zone cost with the v3 sampler's submit-thread
+  `vodka.exe` places first.
+- **Verify:** `idlesub.py` share of GPU idle in `join the line`; phase 64 length; FPS.
 
 ### I. Small ones
 
