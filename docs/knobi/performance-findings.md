@@ -141,6 +141,10 @@ chain and ~2 ms less GPU work per frame, or a lower render resolution.
 
 ### 4.1 Inside the title's recording tasks (sampler, 109k samples, `0bbc554`/`651c9b6`)
 
+> Note (2026-12-16, section 4.6): a stopping sampler cannot tell running from ready-but-preempted; the v4.1 cycle
+> counters show the recording threads running only a minority of their task time, so "title" and "vodka.exe" shares
+> below are shares of task *time*, not of CPU.
+
 | Share | Where |
 |---|---|
 | ~42–44% | title code (flat: hottest 256-byte block 1.7%) |
@@ -275,6 +279,65 @@ Per-frame split of the render thread's loop (Tracy: render thread = the one reco
 - v3 costs: it suspends 8 threads ~1000×/s; city ran ~46–47 fps vs ~49 in `fix2`. Use v3 runs for shares, not FPS.
 - Sampler aside (log `20261216-212410`): `ntdll!NtSetInformationThread` 1.5% of task time = the per-task priority
   boost/restore of the critical-path boost (`apps/larp/src/subrender.rs`, `boost_current_thread_priority`).
+
+### 4.6 CPU budget by thread (sampler v4.1 cpu mode, no stops)
+
+Source (all numbers below unless said otherwise): log `20261216-233028` (2026-12-16 22:30–22:33 UTC), run
+`.\.local\profile.ps1 -Bin ..\vodka-sampler3\target\tracy -NoCardTimes -NoProfiler -SampleCpu`, build = sampler3
+`cd95680` (now `c893e4e` in `fork`). **The log's mark reads `knobi="fe2875b"`, which is wrong for this exe:** the
+worktree's `target\tracy` was seeded from the main one, so its `larp` build script (`apps/larp/build.rs`, `git -C
+<CARGO_MANIFEST_DIR>/../..`, path baked in at compile time) runs git in the *main* worktree, whose HEAD was `fe2875b`
+when the exe was linked at 23:14 (checked: `target\tracy\build\larp-*\output` of the worktree holds main-worktree
+paths and `KNOBI_COMMIT=fe2875b`). It is the right build: the log has 36 `CPU by thread` lines. Analysis:
+`python .local\perfdata\frame-analysis\agg41.py <log>` (city windows: ≥ 3000 draws, ≤ 59 fps; 5139 frames, ~22:31:50–
+22:33:40) and `win41.py <log>` (per 10-s window). Measured = counters/clock; inferred = marked.
+
+- **Frame (measured):** 21.41 ms (46.1 fps, 7120 draws/frame; fit over the 22 5-s lines: 20.76 ms at 6000 draws,
+  21.68 at 7000, same as `thin1`'s 20.9/21.3). Render thread's parts: gap 2.74 / phase 62 0.87 / **worker window
+  12.20** / after 62 without a task 2.05 / **phase 64 3.55** ms. (Compare `thin1`, Tracy connected: window 16.4,
+  phase 64 1.18. Without the profiler the window is ~4 ms shorter and phase 64 / gap / no-task longer, frame the same.
+  Whether the cpu mode itself still inflates phase 64 is open: it stops no thread, its own thread costs 1.6 ms CPU per
+  frame.)
+- **Is the CPU full? Yes (measured).** All threads together: **224 ms CPU per frame = 10.5 of 12 logical CPUs busy
+  on average over the whole frame.** By part (weighted over the windows): gap 8.5, phase 62 7.6, **worker window 12.6**,
+  no task 9.3, phase 64 6.1. The 12.6 > 12 is the booking lag (a thread's counter grows at context switches/ticks, so
+  ~1 ms of cycles lands in the next part; totals are exact, short parts are noisy: per-window gap 5–15, phase 62 3–21);
+  read it as **"saturated in the worker window"** (inferred from > 11 in every window). With SMT, 12 busy logical CPUs
+  = 6 cores with both siblings busy.
+- **Who uses it (measured, ms CPU per frame, total = gap/p62/window/no task/p64):**
+
+  | Group | ms/frame | gap / p62 / window / no task / p64 | busy in gap |
+  |---|---|---|---|
+  | other title threads (x37; job pool etc., **heap feed runs here**) | **109.7** | 12.2 / 3.5 / 76.7 / 8.6 / 8.8 | 4.5 |
+  | translators `larp-list-*` (x6) | **56.6** | 5.9 / 1.6 / 36.2 / 5.6 / 7.4 | 2.2 |
+  | title recording threads (x6, in and out of tasks) | 27.2 | 1.5 / 0.5 / 21.5 / 2.2 / 1.5 | 0.6 |
+  | submit thread | 11.3 | 1.4 / 0.4 / 7.3 / 0.9 / 1.3 | 0.5 |
+  | audio (`larp-apu` x3, XMA x2, `larp-dsp`) | 7.2 | | |
+  | render thread | 3.6 | 0.4 / 0.1 / 2.1 / 0.5 / 0.5 | 0.2 |
+  | DirectStorage (x4), `larp-land`, `larp-relay`, sampler, input, rest | ~7.5 | | |
+
+  Per thread: the submit thread is the single busiest (11.3); next 13 title threads with 5–11 ms each (top six
+  10–11 ms, 7–8 ms of it in the window), then the six translators 8.7–10.7 each; each recording thread only 3.8–5.7.
+- **Between frames (measured):** ~8.5 logical CPUs busy; the title's other threads 12.2 ms of the gap's CPU (4.5
+  hardware threads), translators 5.9 (2.2), submit 1.4. So the gap is not idle: the title's job threads and our
+  translators run through it (the render thread itself waits there, section 4.5).
+- **The recording threads run little of their task time (inferred).** 21.5 ms CPU in a 12.2 ms window over 6
+  threads = 1.8 threads running on average, while Tracy shows them in tasks ~80% of the window (`thin1`: 77.8 ms
+  in tasks per frame). Waits in tasks were ~31% of the stopping sampler's samples (section 4.1), so a good part of
+  the rest is **ready but not running: preempted by the title's job threads and our translators.** The stopping
+  samplers cannot see that (a preempted thread's RIP is in title or vodka code), so section 4.1's "title 42–44%"
+  includes time the thread did not run. This explains lead K's A/B: priority moves the CPU between translators and
+  recording threads, it does not add any.
+- **VODKA's own CPU per frame, ranked:**
+  1. translators `larp-list-*` **56.6 ms** (measured; 25% of all CPU; ~8 µs per draw at 7100 draws). No profile of
+     these threads yet: they have no Tracy zones and no sampler covered them.
+  2. heap feed on the title's job threads: **not measured**; v4 (`foryou.tracy`, log `20261216-224812`) put
+     35–50% of ~7 job threads' running samples in it; if those 7 are the top title threads here (~65 ms), that is
+     **~20–35 ms** (inferred, thread ids differ per run, wide).
+  3. submit thread **11.3 ms** (measured; ~95% inside the layer by v3).
+  4. the layer's share of the recording threads: ~20–25% (v2 sampler) of 27.2 = **~6 ms** (inferred).
+  5. audio emulation 7.2 ms (measured; not a frame-path target), DirectStorage ~2.7.
+- Next: profile the translators (sampler mode `xlate`) and meter the heap feed (`LARP_HEAPFEED_METER`), lead J/K.
 
 ---
 
@@ -472,7 +535,8 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
     a host module (`0x7ff9aec53e10`).
   - The submit thread sorts heap-feed small writes (`heapfeed::flush_sharded_batch` + `sort_unstable` of
     `ShardedSmallWrite`, ~15% of its running samples in that run).
-- **v4.1 (`98ed454`, cpu mode `cd95680`, branch `sampler3`, not yet in `fork`):** the CPU budget without stops. Every round it reads every
+- **v4.1 (`b636b41`, cpu mode `c893e4e`; were `98ed454`/`cd95680` on `sampler3`, merged into `fork` 2026-12-16 after
+  the cpu-mode run worked; results in [section 4.6](#46-cpu-budget-by-thread-sampler-v41-cpu-mode-no-stops)):** the CPU budget without stops. Every round it reads every
   thread's cycle counter (`QueryThreadCycleTime`, all threads of the process, list renewed every second) and books
   the growth to the render thread's part of the frame. Every 10 s: `CPU by thread (...)` (wall ms per frame by part,
   CPU ms per frame, busy hardware threads overall and by part), `CPU by thread group ...` (role, description or
