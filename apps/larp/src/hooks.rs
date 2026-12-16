@@ -1492,10 +1492,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
+            let _zone = larp_tracy::zone!("global tables: another thread's rewrite waited for");
             GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let rewrite = larp_tracy::zone!("global tables: the title rewrites a block's table");
     // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
     // are kept from the draws being translated until it ends. Under the lock
     // above: one rewrite at a time takes the tables' locks.
@@ -1504,6 +1506,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
     drop(drained);
+    drop(rewrite);
     drop(held);
     result
 }

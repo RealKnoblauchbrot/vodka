@@ -2234,7 +2234,12 @@ pub(crate) fn take_test_mirror(handle: u64) -> bool {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
+///
+/// Counts only (diagnostics builds): elsewhere the lookup, two of the
+/// address tables' locks on every texture view the title creates, is not
+/// made.
 pub(crate) fn left(view: &View) {
+    #[cfg(feature = "diagnostics")]
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
     {
@@ -2244,6 +2249,8 @@ pub(crate) fn left(view: &View) {
             None => {}
         }
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = view;
 }
 
 /// The entry at `address` is another's, or none, from now on: a staged view
