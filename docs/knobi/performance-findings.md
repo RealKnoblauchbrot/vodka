@@ -353,7 +353,15 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   (`GLOBAL_TABLE_INSIDE`). Two concurrent rewrites could deadlock.
 - **Measured (`fix2.tracy`):** waiting for another thread's rewrite 12.6×/frame, 627 µs mean = **7.9 ms/frame of thread time** (9.3 while driving); the rewrites themselves 40/frame × 81 µs = 3.3 ms/frame; waiting for translating draws ~0 (0.2 µs). So the holder's time is the title's rewrite (which includes our descriptor work), not our translators. `5baedb5` logs `global tables: ... (N for the same block, M for another block); K binds of an unwritten block inside a rewrite` every 2048 first binds: if M is large and K is 0, a lock per block is likely safe and worth it.
 - **Counted (`fix4`, `5baedb5`):** 340k first binds, 109k waited: 33.8k for the same block, 75.4k for another block; **0 nested**. Waits 6.1 ms/frame.
-- **Next (`b8b77e9`):** `LARP_GLOBAL_TABLE_LOCK=block` (`profile.ps1 -TableLock block`), A/B against the default. Watch the log for the two warnings (shared table, nested rewrite) and for wrong textures.
+- **A/B (`lockA.tracy` one lock / `lockB.tracy` per block, both on the sampler-v3 build `60a4579`+v3, logs `20261216-220920` / `-221414`):**
+  per block ran clean (no shared-table or nested warning, no visual errors reported). Waits for another thread's rewrite
+  8.2 → 2.0 ms/frame (82k waits, 57.5k of them for another block → 19.8k, all same-block); but each rewrite got slower
+  (79 → 121 µs, 3.3 → 4.8 ms/frame). Sampler: waits in task time 22.8% → 6.8% (global table lock 5.0 → 1.1%, title
+  dependency waits 2.9 → 0.1%). **FPS: no clear change** (49.4 vs 48.8 in comparable windows; normalized by draws/frame
+  B is ~+2 fps at 6000 draws and equal at 7000). Explained by section 4.5: the recording threads are idle ~42% of the
+  frame anyway, so less waiting inside the window barely shortens the frame. **Kept opt-in.** Worth re-testing once the
+  frame is less lockstep-bound.
+- **Was next (`b8b77e9`):** `LARP_GLOBAL_TABLE_LOCK=block` (`profile.ps1 -TableLock block`), A/B against the default. Watch the log for the two warnings (shared table, nested rewrite) and for wrong textures.
 - **Before that:** read `fix2.tracy` (built with `ac5e097`): zones `global tables: another thread's rewrite waited for`,
   `global tables: the title rewrites a block's table`, `global tables: a table's draws being translated leave`.
   If most of the hold time is the last zone, shorten that (e.g. fewer lanes, or not waiting for draws of other frame halves)
