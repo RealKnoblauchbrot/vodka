@@ -12455,6 +12455,14 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
+            // `LARP_INDIRECT_PROBE`: one dispatch record, as it ran.
+            if kind == DISPATCH
+                && max == 1
+                && counter.is_none()
+                && let Some(stage) = p.stages.first()
+            {
+                crate::indprobe::after_dispatch(list, stage.shader.hash.as_str(), bounded, at);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

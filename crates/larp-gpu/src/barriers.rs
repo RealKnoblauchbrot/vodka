@@ -1410,6 +1410,21 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     record_buffers(list, &[barrier]);
 }
 
+/// `LARP_INDIRECT_PROBE` (`crate::indprobe`): around the copy of an
+/// indirect record its execution just read. Before: the copy waits for
+/// that read, which the title's own barrier ordered after the record's
+/// write. After: later work on the buffer (the title's next write of the
+/// record) waits for the copy.
+pub(crate) fn probe_copy(list: &HostList, src: &ID3D12Resource, after: bool) {
+    list.note_gpu_barrier_work();
+    let (sync, access) = if after {
+        ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])
+    } else {
+        ([SYNC_EXECUTE_INDIRECT, SYNC_COPY], [ACCESS_INDIRECT_ARGUMENT, ACCESS_COPY_SOURCE])
+    };
+    record_buffers(list, &[Buffer { sync, access, resource: src.as_raw(), offset: 0, size: u64::MAX }]);
+}
+
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
