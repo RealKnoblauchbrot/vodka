@@ -469,6 +469,19 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   exists: check what it already does, log line `send as prepared`); measure per-zone cost with the v3 sampler's submit-thread
   `vodka.exe` places first.
 - **Verify:** `idlesub.py` share of GPU idle in `join the line`; phase 64 length; FPS.
+- **Measured (`lockA.tracy` + its sampler-v3 log `20261216-220920`, city 100–180 s, 21.5 ms/frame):** the title's
+  submit thread (Tracy thread 30) is inside ExecuteCommandLists **~91% of wall time (~19.5 ms/frame)**, the rest it
+  waits for the title (`NtWaitForSingleObject <- title+0x56a00`). Of that, the zone `the title's ExecuteCommandLists`
+  (our submit work: `join the line` 7.0 ms — `small_send` 2.3, `steps` 1.8, `preludes` 1.1, `texture_send` 0.6,
+  `make_waiting` 0.4, `execute and signal` 0.3 …) is only **7.9 ms/frame**. The other **~11.6 ms/frame** is
+  `thin::submitted` (`crates/larp-gpu/src/list/thin.rs`), before that zone and without one: waiting for our translator
+  threads to finish the submitted lists (`Recording::wait_for_change <- submitted` 23.7% + `<- boost_if_epoch` 5.2% of
+  the thread's samples) and translating queued lists inline (`draw::State::bind`, `stage_lists`, `read_in_place`,
+  `watch` drop …). The submit thread is close to saturated, so **the translation tail of the frame's lists is the
+  serial path** (frame ≥ ~19.5 ms → ≤ ~51 fps, matching the observed ceiling).
+- **Next measurement (no rebuild):** `profile.ps1 -ThinTraceMs 2` (`LARP_THIN_TRACE_MS`): per slow submission
+  closing/inline/waited µs, and the last list's chunk timeline with queue time, translate time and thread cycles
+  (cycles ≪ wall time = translators preempted, not slow).
 
 ### I. Small ones
 
