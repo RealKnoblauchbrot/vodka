@@ -4072,7 +4072,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
 
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
     let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
+    // `LARP_SAMPLE_RECORDERS`: this thread counts as busy for the sampler while the task runs.
+    larp_gpu::recsample::busy(base, true);
     let res = exec(task, gctx, async_ctx);
+    larp_gpu::recsample::busy(base, false);
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if track_ema

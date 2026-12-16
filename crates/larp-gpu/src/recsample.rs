@@ -1,0 +1,292 @@
+//! `LARP_SAMPLE_RECORDERS=1` (opt-in, KNOBI fork): where the title's
+//! recording threads spend their time, by module.
+//!
+//! A thread of ours stops each registered recording thread for a moment
+//! about once a millisecond (`SuspendThread`, `GetThreadContext`,
+//! `ResumeThread`), takes its instruction pointer, and lets it go. Only
+//! samples taken while the thread runs a phase task count ([`busy`]); the
+//! rest is idle time between tasks. Every [`REPORT`] the samples are sorted:
+//! the title's image, `vodka.exe` (by function, through the build's PDB),
+//! the driver and the other host modules (by name; ntdll's by export, where
+//! the waits and locks are). The lines go to the log and the profiler.
+//!
+//! Nothing that can take a lock (allocation, the symbol engine) runs while
+//! a thread is stopped: the stopped thread could hold it.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS, SYMOPT_UNDNAME,
+    SymFromAddrW, SymInitializeW, SymSetOptions,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+    GetModuleHandleExW, GetModuleHandleW,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
+    THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+};
+
+/// Threads sampled at most.
+const MOST: usize = 24;
+/// Time between two rounds over the threads.
+const PERIOD: Duration = Duration::from_millis(1);
+/// Time between two reports.
+const REPORT: Duration = Duration::from_secs(10);
+/// Functions named per report.
+const TOP: usize = 14;
+
+struct Slot {
+    tid: AtomicUsize,
+    busy: AtomicBool,
+}
+
+static SLOTS: [Slot; MOST] = [const { Slot { tid: AtomicUsize::new(0), busy: AtomicBool::new(false) } }; MOST];
+static TITLE: OnceLock<(usize, usize)> = OnceLock::new();
+static STARTED: std::sync::Once = std::sync::Once::new();
+
+thread_local! {
+    static MINE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `LARP_SAMPLE_RECORDERS` asks for it.
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SAMPLE_RECORDERS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// The size of the image at `base` from its PE headers (0 if they are not
+/// there).
+fn image_size(base: usize) -> usize {
+    // SAFETY: a mapped image's headers, read only after the "MZ"/"PE" marks.
+    unsafe {
+        if base == 0 || (base as *const u16).read_unaligned() != 0x5A4D {
+            return 0;
+        }
+        let nt = base + ((base + 0x3C) as *const u32).read_unaligned() as usize;
+        if (nt as *const u32).read_unaligned() != 0x4550 {
+            return 0;
+        }
+        // IMAGE_NT_HEADERS64: signature (4), file header (20), then
+        // SizeOfImage at 56 into the optional header.
+        ((nt + 4 + 20 + 56) as *const u32).read_unaligned() as usize
+    }
+}
+
+/// The calling thread runs (`true`) or ends (`false`) a phase task; the
+/// first call registers it and starts the sampler. `title_base` is the
+/// title's image.
+pub fn busy(title_base: usize, running: bool) {
+    if !on() {
+        return;
+    }
+    let slot = MINE.with(|m| {
+        if let Some(i) = m.get() {
+            return Some(i);
+        }
+        // SAFETY: plain query.
+        let tid = unsafe { GetCurrentThreadId() } as usize;
+        let i = SLOTS.iter().position(|s| s.tid.compare_exchange(0, tid, Relaxed, Relaxed).is_ok())?;
+        m.set(Some(i));
+        Some(i)
+    });
+    let Some(i) = slot else { return };
+    SLOTS[i].busy.store(running, Relaxed);
+    STARTED.call_once(|| {
+        let size = image_size(title_base);
+        let _ = TITLE.set((title_base, if size == 0 { 0x0C00_0000 } else { size }));
+        let _ = std::thread::Builder::new().name("larp-recsample".into()).spawn(run);
+    });
+}
+
+fn run() {
+    // SAFETY: the symbol engine is used by this thread only.
+    unsafe {
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymInitializeW(GetCurrentProcess(), std::ptr::null(), 1);
+    }
+    // SAFETY: plain query.
+    let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    let exe_end = exe + image_size(exe);
+    let (title, title_size) = *TITLE.get().unwrap_or(&(0, 0));
+    tracing::info!(title = format_args!("{title:#x}+{title_size:#x}"), "recording-thread sampler on (LARP_SAMPLE_RECORDERS)");
+
+    // Kept for the process's life.
+    let mut handles: [HANDLE; MOST] = [std::ptr::null_mut(); MOST];
+    let mut samples: Vec<usize> = Vec::with_capacity(1 << 16);
+    let (mut idle, mut missed) = (0u64, 0u64);
+    let mut last = Instant::now();
+    let mut modules: HashMap<usize, String> = HashMap::new();
+    let mut names: HashMap<usize, (String, usize)> = HashMap::new();
+    loop {
+        std::thread::sleep(PERIOD);
+        for (i, slot) in SLOTS.iter().enumerate() {
+            let tid = slot.tid.load(Relaxed);
+            if tid == 0 {
+                continue;
+            }
+            if handles[i].is_null() {
+                // SAFETY: plain open of a live thread of this process.
+                handles[i] = unsafe {
+                    OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid as u32)
+                };
+                if handles[i].is_null() {
+                    continue;
+                }
+            }
+            if !slot.busy.load(Relaxed) {
+                idle += 1;
+                continue;
+            }
+            let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+            context.ContextFlags = CONTEXT_CONTROL_AMD64;
+            // SAFETY: our handle; nothing between suspend and resume takes a
+            // lock or allocates.
+            let rip = unsafe {
+                if SuspendThread(handles[i]) == u32::MAX {
+                    None
+                } else {
+                    let got = GetThreadContext(handles[i], &mut context) != 0;
+                    ResumeThread(handles[i]);
+                    got.then_some(context.Rip as usize)
+                }
+            };
+            match rip {
+                Some(rip) => samples.push(rip),
+                None => missed += 1,
+            }
+        }
+        if last.elapsed() < REPORT {
+            continue;
+        }
+        last = Instant::now();
+        report(&samples, idle, missed, (exe, exe_end), (title, title + title_size), &mut modules, &mut names);
+        samples.clear();
+        idle = 0;
+        missed = 0;
+    }
+}
+
+/// The module `rip` is in, by file name.
+fn module_of(rip: usize, modules: &mut HashMap<usize, String>) -> String {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: plain query; FROM_ADDRESS takes the address as the name.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            rip as *const u16,
+            &mut module,
+        )
+    } != 0;
+    if !found {
+        return "(no module)".into();
+    }
+    modules
+        .entry(module as usize)
+        .or_insert_with(|| {
+            let mut path = [0u16; 512];
+            // SAFETY: a module of this process and our buffer.
+            let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+            let path = String::from_utf16_lossy(&path[..n]);
+            path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned()
+        })
+        .clone()
+}
+
+/// The function `rip` is in, with its start (from the symbol engine).
+fn function_of(rip: usize, names: &mut HashMap<usize, (String, usize)>) -> (String, usize) {
+    if let Some(known) = names.get(&rip) {
+        return known.clone();
+    }
+    const MAX: usize = 256;
+    let mut buffer = vec![0u64; (size_of::<SYMBOL_INFOW>() + MAX * 2).div_ceil(8)];
+    let info = buffer.as_mut_ptr().cast::<SYMBOL_INFOW>();
+    let mut displacement = 0u64;
+    // SAFETY: our buffer, large enough for the structure and MAX characters.
+    let found = unsafe {
+        (*info).SizeOfStruct = size_of::<SYMBOL_INFOW>() as u32;
+        (*info).MaxNameLen = MAX as u32;
+        SymFromAddrW(GetCurrentProcess(), rip as u64, &mut displacement, info) != 0
+    };
+    let named = if found {
+        // SAFETY: NameLen characters written at Name.
+        let name = unsafe {
+            let n = ((*info).NameLen as usize).min(MAX);
+            String::from_utf16_lossy(std::slice::from_raw_parts((*info).Name.as_ptr(), n))
+        };
+        (name, rip - displacement as usize)
+    } else {
+        ("?".into(), rip)
+    };
+    names.insert(rip, named.clone());
+    named
+}
+
+fn report(
+    samples: &[usize],
+    idle: u64,
+    missed: u64,
+    exe: (usize, usize),
+    title: (usize, usize),
+    modules: &mut HashMap<usize, String>,
+    names: &mut HashMap<usize, (String, usize)>,
+) {
+    let n = samples.len() as f64;
+    if samples.is_empty() {
+        return;
+    }
+    let mut by_module: HashMap<String, u64> = HashMap::new();
+    let mut by_vodka: HashMap<String, u64> = HashMap::new();
+    let mut by_host_fn: HashMap<String, u64> = HashMap::new();
+    let mut by_title: HashMap<usize, u64> = HashMap::new();
+    for &rip in samples {
+        if (title.0..title.1).contains(&rip) {
+            *by_module.entry("title".into()).or_default() += 1;
+            *by_title.entry((rip - title.0) & !0xFF).or_default() += 1;
+        } else if (exe.0..exe.1).contains(&rip) {
+            *by_module.entry("vodka.exe".into()).or_default() += 1;
+            *by_vodka.entry(function_of(rip, names).0).or_default() += 1;
+        } else {
+            let module = module_of(rip, modules);
+            let (function, _) = function_of(rip, names);
+            *by_host_fn.entry(format!("{module}!{function}")).or_default() += 1;
+            *by_module.entry(module).or_default() += 1;
+        }
+    }
+    let pct = |c: u64| 100.0 * c as f64 / n;
+    let sorted = |m: &HashMap<String, u64>, k: usize| {
+        let mut v: Vec<_> = m.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        v.into_iter().take(k).map(|(name, c)| format!("{name} {:.1}%", pct(*c))).collect::<Vec<_>>().join("; ")
+    };
+    let title_pct = pct(by_module.get("title").copied().unwrap_or(0));
+    let vodka_pct = pct(by_module.get("vodka.exe").copied().unwrap_or(0));
+    larp_tracy::plot!("recording threads: in the title (%)", title_pct);
+    larp_tracy::plot!("recording threads: in vodka.exe (%)", vodka_pct);
+    let busy_share = 100.0 * n / (n + idle as f64);
+    tracing::info!(
+        "recording threads sampled: {} samples while running tasks ({busy_share:.0}% of the rounds), {missed} missed; by module: {}",
+        samples.len(),
+        sorted(&by_module, 10)
+    );
+    tracing::info!("recording threads sampled: vodka.exe by function: {}", sorted(&by_vodka, TOP));
+    tracing::info!("recording threads sampled: host modules by function: {}", sorted(&by_host_fn, TOP));
+    let mut hot: Vec<_> = by_title.iter().collect();
+    hot.sort_by(|a, b| b.1.cmp(a.1));
+    let hot = hot
+        .into_iter()
+        .take(8)
+        .map(|(off, c)| format!("title+{off:#x} {:.1}%", pct(*c)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!("recording threads sampled: title by 256-byte block: {hot}");
+    larp_tracy::message!("recording threads: title {title_pct:.0}%, vodka.exe {vodka_pct:.0}%");
+}

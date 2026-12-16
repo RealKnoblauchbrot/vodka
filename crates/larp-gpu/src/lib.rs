@@ -94,6 +94,7 @@ mod host;
 mod indirect;
 pub mod knobi;
 mod indprobe;
+pub mod recsample;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
