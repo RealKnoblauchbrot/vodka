@@ -1,0 +1,358 @@
+# KNOBI fork: performance findings and open work
+
+State: 2026-12-16, branch `fork` at `ac5e097` (upstream v0.7.6 = `0f331e0` + our commits).
+Written so that several agents can work on separate leads at the same time. Each lead in
+[section 8](#8-open-leads-as-agent-tasks) is a self-contained task card.
+
+Goal of the user: **60 stable real fps with good 1% lows**, as little upscaling as possible,
+on the user's PC (below). Today: ~51–55 fps in the dense city through the launcher, sometimes 60;
+~49 fps with the Tracy build (profiler costs ~5–10 fps).
+
+---
+
+## 0. Rules for agents working from this file
+
+- **Branches:** `main` mirrors upstream (`upstream` = skuza-oss/vodka, push disabled). Our work is on
+  `fork` (private remote `origin` = RealKnoblauchbrot/vodka). Make your own branch or worktree from
+  `fork` for your task (`git worktree add ..\vodka-<task> -b <task> fork`). Push only when the user asks.
+- **Builds are expensive:** fat LTO, ~4–5 min for the Tracy build, ~10 min for the release package.
+  A shader-translator change (`crates/larp-shader/**`, `crates/larp-gpu/src/shader_cache.rs`) changes
+  the shader cache key: ~14 min of recompiling at the next game start. Ask the user before that.
+- **One build hand-off at a time.** The user tests from `target\tracy\vodka.exe` (Tracy) and installs
+  releases from `dist\VODKA-Setup.exe`. Two agents writing `target\tracy` at once break each other.
+  In a worktree, use its own target dir and tell the user which exe to run.
+- **Measure before and after** with the same tool and the same spot ([section 2](#2-how-to-measure)).
+  Route, time of day and NPC density change FPS by several fps; 1% lows are noisy.
+- **Never** run or build code from third-party forks (see section 9). Never post to upstream GitHub
+  issues without the user's explicit OK.
+- Commit messages end with the attribution line the session gives you.
+
+---
+
+## 1. Setup
+
+| | |
+|---|---|
+| GPU | AMD Radeon RX 9070 XT (RDNA 4, 16 GB, device 0x7550), driver 32.0.32029.2010. No NVIDIA: DLSS, Reflex, MFG do not apply; FSR/XeSS only. |
+| CPU | Ryzen 5 7600X3D, 6 cores / **12 threads (SMT on, confirmed in logs)** |
+| OS | Windows 11 Pro, German locale (HRESULT texts in German) |
+| Title | id `7952987A`, one supported build (`KNOWN_BLAKE3` b99f876b… in `crates/larp-hle/src/joinwake.rs`) |
+| Console profile | **Series S** (decided: stay on S for now) |
+| Output / render | 2560x1440 output, FSR Quality → render 1712x960 |
+| Launcher config | `%APPDATA%\app.skuza.vodka\launcher-config.json` (data, cache, bindings, resolution, console, launch options) |
+| Installed game exe | `%LOCALAPPDATA%\VODKA\vodka.exe` (with runtimes and mods); the launcher always starts this one |
+
+### Our commits on `fork` (top first)
+
+| Commit | What |
+|---|---|
+| `ac5e097` | Address tables `TARGETS_AT`/`ADDRESSED` Mutex→RwLock; `texevents::left` lookup only in diagnostics builds; Tracy zones around the global table lock |
+| `651c9b6` | Unkept host lists dropped on thread `larp-list-reaper`; shape hash once per view, 2 words/round, thread cache before global index |
+| `0bbc554`, `2a9c9da` | `LARP_SAMPLE_RECORDERS` sampler (v1, v2) |
+| `8d44e07` | Port of vodka-rdna #79: opt-in `LARP_JOIN_WAKE`, `LARP_WAIT_SPIN_US` |
+| `1ba4594` | KNOBI marks (`KNOBI <commit>` in caption, F9 overlay, log, launcher; launcher refuses official updates) |
+| `c5dac15` | Tracy sampling / context switches / system tracing compiled in (local only; upstream keeps them off for Wine) |
+| `5a0117f` | Card-zone timestamp heap pool (removed profiler-only cost from list reset) |
+| `57969ef` | `LARP_INDIRECT_PROBE` (indirect dispatch group-count readback) |
+| `07ca4e3` | Tracy zones: BVH build, list reset/close, allocators |
+
+---
+
+## 2. How to measure
+
+### Launch
+
+`.\.local\profile.ps1` (untracked, git-excluded) starts `target\tracy\vodka.exe` **with exactly the
+launcher's settings** (reads `launcher-config.json`; same data/saves, cache, bindings, resolution,
+console, mods). Differences on purpose: Tracy exe, F9 overlay on, log file, card times.
+
+| Flag | Effect |
+|---|---|
+| `-NoCardTimes` | no `LARP_CARD_TIMES` log (GPU timestamps still run while Tracy is connected) |
+| `-SampleRecorders` | `LARP_SAMPLE_RECORDERS=1`: in-process sampler of the title's recording threads, log every 10 s |
+| `-GpuCrashDetails` | `LARP_D3D12_DRED=hw` (also a workaround for the loading-screen hang, section 7) |
+| `-SubrenderWorkers N` | title recording threads (default 6; 5 keeps the title's async compute on) |
+| `-JoinWake report\|1\|all`, `-WaitSpinUs N` | #79 port options |
+| `-IndirectProbe <hash,...>` | group counts of indirect dispatches of those shaders |
+| `-ShaderProfiles <spec>`, `-ShaderSave` | `LARP_SHADER_PROFILES`, `LARP_SHADER_SAVE` → `.local\shader-save` |
+| `-Console`, `-Resolution`, `-OwnData` | overrides; `-OwnData` uses the old `%LOCALAPPDATA%\larp\data` |
+| `-Fine` | `LARP_TRACY_FINE=1`: per-call zones (very heavy) |
+
+Standard A/B run: `.\.local\profile.ps1 -NoCardTimes -SampleRecorders`, dense city spot,
+~1 min standing in a crowded area, ~1 min walking. Traces go to `DEBUG\traces\<name>.tracy`.
+
+### Where data lands
+
+- Logs: `%LOCALAPPDATA%\larp\logs\<yyyymmdd-hhmmss>.log` (newest = last run). VODKA refuses log files inside the repo.
+- Crashes: `<data>\7952987A\crashes.log`; launcher log `%APPDATA%\app.skuza.vodka\logs\launcher.log`.
+- Tracy 0.14.1: `.local\tracy\tracy-profiler.exe`, `.local\tracy\tracy-csvexport.exe`.
+- Aggregates of `fix1.tracy`: `.local\perfdata\fix1_zones.csv`, `fix1_zones_self.csv`.
+
+### Tracy export cheatsheet
+
+Zone names contain commas: always use `-s '|'`.
+
+```
+X=.local/tracy/tracy-csvexport.exe
+$X -s '|' T.tracy            # per zone totals (name|src_file|src_line|total_ns|total_perc|counts|mean_ns|min_ns|max_ns|std_ns)
+$X -s '|' -e T.tracy         # same, self time
+$X -s '|' -u -f "<zone>" T.tracy   # per event: name|src_file|src_line|ns_since_start|exec_time_ns|thread|value
+$X -s '|' -g T.tracy         # GPU zones: name|src_file|start|duration
+$X -m T.tracy                # messages
+```
+
+Frames: count events of zone `the title's present` (`-u -c -f "the title's present"`). Title phases are zones
+`title records phase <n>[: name]`. Per-event exports can be hundreds of MB: stream them.
+
+### The recording-thread sampler (`crates/larp-gpu/src/recsample.rs`)
+
+Every ~1 ms it suspends each title recording thread that is inside a task (`lpt_exec_task` in
+`apps/larp/src/subrender.rs`), reads RIP, copies 4 KiB of stack, resumes. Every 10 s it logs:
+`recording threads sampled: ... by module`, `vodka.exe by function` (PDB symbols),
+`host modules by function`, `host calls by caller` (wait/kernel samples with up to two vodka.exe
+callers and one title return address, found by scanning the stack copy; stale frames can appear, e.g.
+`RawVec::grow_one` in a chain is usually noise), `title by 256-byte block`.
+Weight reports by their sample count when adding them up.
+
+---
+
+## 3. Latest numbers (dense city, night, Tracy build `651c9b6`, `-NoCardTimes -SampleRecorders`)
+
+| | Value |
+|---|---|
+| Avg FPS (city window) | 49.1 (launcher release without Tracy: 51–55, sometimes 60) |
+| Median frame | 19.6 ms; p99 34.8 ms; 1% low ~24 fps |
+| GPU busy | ~74% of wall time → GPU alone would allow ~66 fps |
+| Title recording threads | 6 threads, ~56 ms thread time per frame in `title records phase` zones |
+| Hitches > 65 ms | only while loading/spawning/teleporting (BVH/translation wait, section 8 C) |
+
+So: **CPU (recording) and GPU are both close to the limit.** 60 fps needs both a shorter recording
+chain and ~2 ms less GPU work per frame, or a lower render resolution.
+
+---
+
+## 4. Where the CPU time goes
+
+### 4.1 Inside the title's recording tasks (sampler, 109k samples, `0bbc554`/`651c9b6`)
+
+| Share | Where |
+|---|---|
+| ~42–44% | title code (flat: hottest 256-byte block 1.7%) |
+| ~20% | vodka.exe |
+| ~22% | `ntdll!ZwWaitForAlertByThreadId` (blocked on a lock/condvar/WaitOnAddress) |
+| ~4.5% | `ntdll!ZwDelayExecution` (the title's `Sleep`) |
+| ~1–5% | `win32u` (kernel graphics calls; was 5.2% before `651c9b6`) |
+| ~2% | VCRUNTIME (memcpy etc.), ~1% AMD driver, ~0.6% D3D12Core |
+
+Waits by caller (after `651c9b6`):
+
+| Share | Wait | Owner |
+|---|---|---|
+| 4.6% | `Sleep` called by the title | title |
+| 4.2% | Rust `Mutex::lock_contended` with a title return address (HLE export the title calls; exact export not identified) | ours |
+| 4.1% | `GLOBAL_TABLE_LOCK` in `global_table_bound_gfx` (`apps/larp/src/hooks.rs`) | ours |
+| 3.4% | plain waits from title code (task-graph dependencies, title+0x4dbd900 region) | title |
+| 1.6% | `vodka::subrender::on_light_at_63b4` | ours (intended sync point) |
+| 0.9% | `larp_gpu::draw::State::bind` lock | ours |
+
+vodka.exe by function (after `651c9b6`): `descriptor::words_for` 1.9%, `descriptor::create_placed_srv` 1.4%,
+`descriptor::shape_known` 1.2%, `larp_read_in_place_avx2_at` 1.0%, `tablefill::will_write` 0.7%,
+`descriptor::placed_record` 0.6%, `heap_events::material_binding` 0.6%, `thin::bind_table` 0.5%,
+`mi_theap_realloc_aligned` 0.5%, `HostHeap::make_from` 0.5%, `descriptor::view_at` 0.4%,
+`mi_malloc_aligned` 0.4%, `object::add_ref` 0.3%, `rt::record_jobs` 0.2%.
+
+### 4.2 Title phases (CPU ms per frame, whole `fix1.tracy` incl. loading; zone `title records phase <n>`)
+
+| ms/frame | Phase | | ms/frame | Phase |
+|---|---|---|---|---|
+| 5.25 | 78 (max 468 ms: contains BVH builds) | | 1.58 | 14 |
+| 4.57 | 1: lighting | | 1.55 | 83 |
+| 3.52 | 21: paraboloid shadows | | 1.52 | 8 |
+| 3.44 | 64: end of the frame's draws | | 1.50 | 76: g-buffer, trees |
+| 3.34 | 11: scene, water | | 1.48 | 15: scene, post effects |
+| 2.72 | 69: g-buffer, batch lod | | 1.42 | 13 |
+| 2.61 | 65: g-buffer, depth prepass | | 1.17 | 84 |
+| 2.43 | 67 | | 0.98 | 70: g-buffer, lod |
+| 2.10 | 19: indirect lighting | | 0.95 | 58 |
+| 2.09 | 30: hud | | 0.87 / 0.86 | 74: decals / 73: cutout |
+| 2.09 | 36 | | 0.73 | 18: reflection map |
+
+These are thread times on 6 parallel threads; the frame is limited by the longest dependency chain,
+not the sum. Phase names come from `crates/larp-game` (subrender tables).
+
+### 4.3 Other threads (ms per frame, `fix1.tracy`)
+
+- Submission thread: `frame event wait` 5.2, `the title's ExecuteCommandLists` 4.9 (of it `execute_late: join the line` 4.1).
+- `wait: the card (a fence)` 15.2 (frame latency wait, normal when GPU-near-bound).
+- `list: reset` 193/frame × 32 µs = 6.2 ms (driver `Reset` 2.9 ms of it, 210 calls/frame).
+- **Host list churn:** `host list made` 42.6/frame (16 µs each, on recording/translator threads) and
+  `host list: dropped off the title's thread` 58.1/frame (165 µs each, now on the reaper thread). See lead A.
+- DirectStorage: request/read/inflate up to ~17 ms/frame of its own threads while streaming.
+- Shader translation / pipeline blobs: only after new areas load; worst frames 1 s.
+
+---
+
+## 5. Where the GPU time goes
+
+City (`citydrive2.tracy`, card times on, 1712x960): ~20 of 26 ms per frame busy.
+
+- Compute 9.7 ms/frame, spread over many shaders; the most expensive single one 0.5 ms (`39f0e9aeb156a61c`).
+- Scene geometry (g-buffer) 6.5 ms.
+- Post effects ~0.9 ms, RT structure builds ~0.8 ms, shadows ~0.8 ms.
+- Title async compute: with 5 recording threads the title keeps its async compute switch; GPU busy fell 75%→60–67% (overlap works, ~1.5 ms/frame) but FPS did not rise (CPU-bound).
+- ~6 ms/frame GPU idle gaps between submissions (GPU waits for the CPU).
+
+Prologue fog (`Prolog almost complete.tracy`, 63–240 s): GPU 100% busy, compute shader
+`7a071f906f98311b` (GatherRaymarchedLocalLightsClassified20, indirect dispatch) **27–31 ms per frame**.
+Not present in the city. See lead E.
+
+---
+
+## 6. What the game itself uses (title side)
+
+- **No single hot spot in title code.** 40%+ of recording time, flattest profile; hottest blocks:
+  title+0x4d9f000 1.7%, +0x550cf00 1.6%, +0x550ce00 1.05%, +0x3262900 0.5%, +0x32700 0.4%,
+  +0x33f00 0.3%, +0x4dbce00 0.3%. The 0x4d9xxxx–0x4e4xxxx range is the job system
+  (`Job_PoolWakeWorkers` = title+0x4da4240, `TaskGraph_WaitAndReset` = title+0x5098940, from
+  `crates/larp-hle/src/joinwake.rs`). +0x550ce00/+0x550cf00 is unidentified (a spin or a hot
+  inner loop; worth a look). Low addresses (+0x32700, +0x33f00) are probably CRT memcpy/memset.
+  There is no symbol table for the title in this repo; RVAs of hooked functions are in
+  `crates/larp-game/src/hooks.rs` and `subrender_table.rs`.
+- **The title's `Sleep` calls** (from `framewaits::sleeps`, only logged with card times on;
+  older run, all threads, per frame): `+0x2215b0b Sleep(1000)` 19–24 ms asleep, `+0x3da3da9 Sleep(16)` 19–24 ms,
+  `+0x25a595c Sleep(13)` 17–20 ms, `+0x1e951bb Sleep(2)` ~10 ms, `+0x43ae2ad Sleep(2)` ~10 ms,
+  `+0x3a1a214 Sleep(1)` ~4 ms, `+0x986b03 Sleep(0)` 1×/frame but ~2.5 ms asleep (a yield that comes back late
+  on a busy CPU; this one is on the recording threads), `+0x32b59a8 Sleep(0)` ~0.9 ms.
+  Most are waiting loops on non-recording threads.
+- **Title task graph:** ~1/3 of ~350 joins/s found queued work with sleeping workers
+  (`LARP_JOIN_WAKE=report`), but waking them (`=1`) gave no FPS (section 7).
+- **Title settings that change CPU/GPU load** (`crates/larp-game/src/settings.rs`, written to
+  `<data>\7952987A\settings.ini`, all marked `untested`, F10 applies `When::Now` keys immediately):
+  - Likely CPU (draw count): `lod_scale`, `small_cull_threshold`, `grass_lod`, `tree_quality`,
+    `imposter_quality`, `vehicle_hd_count`, `vehicle_lod_bias`, `decoration_resolution_shift`, `damage_models_enabled`.
+  - Likely GPU: `volumetrics_quality`, `volumetrics_lighting_quality`, `volumetrics_raymarch_resolution_unclamped`
+    (upstream issue #2709 reported +13% on an RTX 4090), `directional_shadow_quality`, `local_shadow_quality`,
+    `global_illumination_quality`, `lighting_quality`, `reflection_quality`, `water_*`, `rt_*`, `shadow_*`, `ssro_sample_count`, `pom_quality`, `vrs_enabled`.
+  - Switches: `async_compute_enabled`, `transfer_queues_enabled`.
+  None of these have been A/B-tested yet. See lead D.
+
+---
+
+## 7. Done, tried, and ruled out
+
+| What | Result |
+|---|---|
+| Upstream v0.7.6 (CPU starvation fix `19c68e6`, frame pacing `3f1f5ef`) | likely the biggest gain so far: city 31–41 fps (v0.7.5, card times on) → 38–47 fps (v0.7.6); different times of day, not a clean A/B |
+| Card-zone timestamp pool (`5a0117f`) | removed profiler-only cost (list reset 189 → 38 µs); no effect on release |
+| Host lists dropped off-thread (`651c9b6`) | `DestroyAllocation2` on recording threads 4.8% → 0.2% |
+| Shape hash/lookup (`651c9b6`) | 3.5% → 1.2%; with the above: records-phase time 60.8 → 56.3 ms/frame, 47.0 → 49.1 fps; launcher ~50 → 51–55 |
+| Address tables RwLock, `left` diagnostics-only (`ac5e097`) | built, **not measured yet** (trace `fix2.tracy` pending) |
+| 5 recording threads (title async compute on) | GPU busy −10 pts, FPS 46.5 → 44.0, 1% low 26.8 → 29.2: no gain |
+| 8 recording threads | 46.5 fps, threads only 50–57% busy: no gain |
+| `LARP_JOIN_WAKE=1` (#79) | no FPS change; fewer >65 ms hitches (7 → 3), likely chance |
+| `LARP_WAIT_SPIN_US=50` | no gain; one city flicker seen → keep off |
+| #78 `LARP_KEEP_SRV_LAYOUT` (vodka-rdna) | not ported: title barriers cost only 0.09 ms/frame GPU; hang risk on RDNA4 |
+| "list reset costs a core" | wrong; it was profiler overhead (card zones) |
+| SMT | already on |
+
+### Stability: DXGI_ERROR_DEVICE_HUNG (0x887A0006)
+
+Intermittent hang in the loading screen / first 3D frames on the RX 9070 XT. DRED once showed a page fault in a
+recently freed "list scratch" at an `ExecuteIndirect`. Matches upstream issues #2030, #2031, #2479, #1979.
+Runs with `LARP_D3D12_DRED=hw` (`-GpuCrashDetails`) have not hung so far (timing-sensitive). Before a hang the log shows
+RT dispatches over unbuilt structures dropped and a 700 ms translation wait. Suggested, not yet tried:
+`LARP_AMD_FAST_FP=0`, minimal RT settings, `frame_generation=off`.
+
+### Shader compile (first boot)
+
+Full first boot: 19k translations (843 thread-s, VODKA) vs 81k driver pipeline creates (5,702 thread-s, AMD driver):
+the driver is 85% of compile time. Worst compute shaders: `1a72961fb4e91af0`, `2e28ea6fb9dad3c2` (12 s each to translate),
+`efdb8133aabc37fe` (6 s driver). Cache key = BLAKE3 of larp-shader sources + settings + GPU, not the build id.
+
+---
+
+## 8. Open leads as agent tasks
+
+Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, how to verify, risk.
+
+### A. Host list churn: ~43 made and ~58 dropped per frame — **high value, low-medium risk**
+
+- **Facts:** `host list made` 42.6/frame (16 µs each, on whichever thread needs a list; thread not checked), `host list: dropped off the title's
+  thread` 58.1/frame (165 µs each). The idle pool (`IDLE`, `IDLE_MOST = (1024 lists, 256 MiB)` in
+  `crates/larp-gpu/src/list.rs`) should make both near zero. A list is dropped in `impl Drop for HostLease` when it did not run
+  (`ran` false), when `IDLE_FULL` is set, or when `idle.1 + scratch_kept() > 256 MiB`. Each made list = 2 allocators + 2 lists,
+  some a budget and an argument buffer: kernel allocations.
+- **Do first:** count which of the three reasons fires (counters `copystat::C::HostListsOver/HostListsNotRun` exist in
+  diagnostics builds; or add a Tracy plot/log line). Check whether lists with large `scratch_kept()` blow the byte budget.
+- **Ideas:** when over the byte budget, give the list's scratch chunks back (`host::give_chunks`) and keep the list itself;
+  find out why lists are dropped without running and whether they can be reset and reused.
+- **Verify:** both counts near 0 in Tracy; sampler: less time in `host list made` callers; FPS A/B.
+
+### B. Global table lock (`GLOBAL_TABLE_LOCK`, 4.1% of recording time) — **medium value, high risk**
+
+- **Where:** `global_table_bound` in `apps/larp/src/hooks.rs`; table locks in `crates/larp-gpu/src/list/thin.rs`
+  (`Rewriting`, `table_writing`, `LOCKS`). One lock for all 62 blocks, so a first bind of block A waits for a rewrite of block B.
+  The holder also takes write locks on every lane of each table it writes and waits for translating draws to leave.
+- **Why one lock:** rewrites take table locks lazily in any order, and a block's setter may bind another block
+  (`GLOBAL_TABLE_INSIDE`). Two concurrent rewrites could deadlock.
+- **Do first:** read `fix2.tracy` (built with `ac5e097`): zones `global tables: another thread's rewrite waited for`,
+  `global tables: the title rewrites a block's table`, `global tables: a table's draws being translated leave`.
+  If most of the hold time is the last zone, shorten that (e.g. fewer lanes, or not waiting for draws of other frame halves)
+  instead of splitting the lock.
+- **Verify:** sampler share of `global_table_bound_gfx` waits; no new rendering errors (wrong/null textures for a frame).
+
+### C. Load/teleport freezes (1% lows) — **high value for lows, medium risk**
+
+- **Facts:** freezes up to 1.1 s while loading, spawning or teleporting. In the worst one, 921 ms was
+  `rt::record` → `list::with_recording` → `thin::for_external` → `Recording::wait`: the BVH hook waits until the translator
+  threads replayed the list's earlier commands, then records the builds (59 ms). Computing the builds is cheap.
+- **Idea:** compute the build jobs at the title's call as now, but put only their recording into the deferred command stream
+  as an op, so nothing waits (`crates/larp-gpu/src/rt.rs`, `crates/larp-gpu/src/bvh.rs`, `crates/larp-gpu/src/list/thin.rs`).
+- **Verify:** Tracy `thin_wait`/`ray tracing: build: ...` zones; hitch count > 65 ms after a teleport.
+
+### D. Title settings A/B — **possibly high value, no code**
+
+- **Goal:** find title settings that cut CPU recording time (draw count) or GPU time without big visual loss, so FSR can stay at Quality.
+- **How:** one key at a time in `%APPDATA%\app.skuza.vodka\data\7952987A\settings.ini` (or F10), same city spot,
+  `.\.local\profile.ps1 -NoCardTimes -SampleRecorders` or the launcher + F9. Keys in section 6. Check `When::Reset` keys need a restart.
+- **Verify:** FPS, records-phase ms/frame, GPU busy %; screenshots for visual cost.
+
+### E. Prologue fog shader `7a071f906f98311b` (27–31 ms GPU) — **high value in fog scenes**
+
+- Needs a run at the prologue fog spot (first half of the prologue, ~1–4 min in). Run with
+  `-IndirectProbe 7a071f906f98311b,9c15f00bc28065f6`. The pass's own cap at 2160p is 9,180 groups; scale it by the render resolution (~580 at 960x544).
+  Hundreds = real work, translation slow (try `-ShaderProfiles '7a071f906f98311b=standard'` etc., `-ShaderSave` to dump it,
+  hand-written replacement as for `136986812880cead` in `shaders\replace`). Thousands = classification pass bug.
+- Also try `volumetrics_raymarch_resolution_unclamped = on` and lower `volumetrics_*` there.
+
+### F. Remaining view-creation cost (~6%) — **low-medium value, medium risk**
+
+- `crates/larp-gpu/src/descriptor.rs` (`words_for`, `create_placed_srv`, `placed_record`, `shape_known`), `tablefill::will_write`,
+  `stage::carry`, `host::HostHeap::make_from`. Many copies of 56–64-byte descriptions per view; `remake` on every placed create.
+  Must stay bit-exact (wrong views = black/garbage textures). Shapes/hash are in-memory only (`651c9b6` changed the hash safely).
+
+### G. HLE mutex contended from title code (4.2%) — **medium value, unknown risk**
+
+- Sampler chains `ZwWaitForAlertByThreadId <- Mutex::lock_contended <- title+0x4e4ca00` (and +0x4e30c00, +0x5004400, +0xb28e00):
+  a vodka export the title calls takes a std `Mutex`. Identify which export (improve the sampler: keep the first vodka.exe
+  return address that is not in std, or log the import the title called from those RVAs), then see if it can be lock-free or sharded.
+
+### H. GPU side — **needed for a stable 60**
+
+- GPU is ~15 ms of 16.7 at 60 fps. Options: settings (lead D), per-shader translator profiles for the top compute shaders
+  (`LARP_SHADER_PROFILES`), checking GPU idle gaps between submissions (Tracy GPU rows + `submission` zones).
+
+### I. Small ones
+
+- `+0x986b03 Sleep(0)` on recording threads (~2.5 ms asleep per frame): a yield that comes back late; could become
+  `SwitchToThread`/short spin, semantics must stay a yield (`crates/larp-hle/src/modules/waits.rs`).
+- `vodka::subrender::on_light_at_63b4` waits (1.6%), `draw::State::bind` lock (0.9%).
+
+---
+
+## 9. Third-party fork VGLALALA/vodka-rdna (reviewed 2026-12-16 at `706416a`)
+
+Base upstream v0.6.1, 128 own commits, AMD-focused. No malware found. Trust risk: CI mirrors to `git.gtahub.st` and
+auto-merges PRs from allow-listed authors. Fetched objects only (`refs/rdna/main`), never built or run.
+Ported: #79 (see section 7). Candidates not ported: #78 `LARP_KEEP_SRV_LAYOUT`, `LARP_SWAP_BUFFERS=3`, `LARP_EVEN_PACING`,
+#80 DirectStorage adaptive staging (upstream 0.7.6 has its own), AMD Anti-Lag 2 (latency only).
