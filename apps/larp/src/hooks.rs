@@ -1448,6 +1448,24 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// With `LARP_GLOBAL_TABLE_LOCK=block` ([`per_block_locks`]), a lock per
+/// block in place of [`GLOBAL_TABLE_LOCK`]: in a dense city two in three
+/// first binds that waited waited for another block's rewrite, 6-8 ms of
+/// the recording threads' time a frame, and no block was rewritten inside
+/// another's.
+static GLOBAL_TABLE_BLOCK_LOCKS: [std::sync::Mutex<()>; 128] = [const { std::sync::Mutex::new(()) }; 128];
+
+/// `LARP_GLOBAL_TABLE_LOCK=block`: a lock per global block (opt-in).
+fn per_block_locks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_GLOBAL_TABLE_LOCK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("block"));
+        if on {
+            tracing::info!("global tables: a lock per block (LARP_GLOBAL_TABLE_LOCK=block)");
+        }
+        on
+    })
+}
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
@@ -1486,11 +1504,18 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         if !written {
             // A block's setter bound another block not written this frame:
             // that one is rewritten inside this rewrite, under its lock.
-            GLOBAL_TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            if GLOBAL_TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed) == 0 && per_block_locks() {
+                tracing::warn!(
+                    block = index,
+                    "global tables: a block was rewritten inside another block's rewrite; with a lock per block \
+                     (LARP_GLOBAL_TABLE_LOCK=block) it is not under its own lock: use one lock"
+                );
+            }
         }
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    let lock = if per_block_locks() { &GLOBAL_TABLE_BLOCK_LOCKS[index % GLOBAL_TABLE_BLOCK_LOCKS.len()] } else { &GLOBAL_TABLE_LOCK };
+    let held = match lock.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1504,7 +1529,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             }
             let held = {
                 let _zone = larp_tracy::zone!("global tables: another thread's rewrite waited for");
-                GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+                lock.lock().unwrap_or_else(|e| e.into_inner())
             };
             // Whether the wait was for this block's rewrite (it is written
             // now) or another block's (a lock per block would not have
@@ -1524,8 +1549,10 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let rewrite = larp_tracy::zone!("global tables: the title rewrites a block's table");
     // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
     // are kept from the draws being translated until it ends. Under the lock
-    // above: one rewrite at a time takes the tables' locks.
-    let drained = larp_hle::thin_drain();
+    // above: one rewrite at a time takes the tables' locks (with a lock per
+    // block, one rewrite of each block; the tables a block writes are its
+    // own, which `thin` checks).
+    let drained = larp_hle::thin_drain_for(index as u32);
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);

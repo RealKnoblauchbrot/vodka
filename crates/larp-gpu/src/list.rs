@@ -3441,6 +3441,12 @@ pub fn thin_drain() -> Option<impl Sized> {
     thin::drain()
 }
 
+/// [`thin_drain`] for a rewrite of global block `block` (said, so that a
+/// table two blocks write is noticed).
+pub fn thin_drain_for(block: u32) -> Option<impl Sized> {
+    thin::drain_for(block)
+}
+
 /// Held around a draw's reading of persistent table `i` (none unless list
 /// calls are written down: `thin`).
 pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {

@@ -2149,6 +2149,22 @@ pub(crate) fn drain() -> Option<Rewriting> {
     on().then(Rewriting::begin)
 }
 
+/// [`drain`] for a rewrite of global block `block`, which [`table_writing`]
+/// notes per table: with a lock per block (`LARP_GLOBAL_TABLE_LOCK=block`)
+/// rewrites of two blocks run at once, and a table both of them wrote could
+/// leave each waiting for the other's locks. That is said (once) if seen.
+pub(crate) fn drain_for(block: u32) -> Option<Rewriting> {
+    on().then(|| {
+        REWRITE_BLOCK.set(block);
+        Rewriting::begin()
+    })
+}
+
+/// Per persistent table, the block (plus one; 0 none) whose rewrite last
+/// locked it ([`drain_for`]).
+static TABLE_BLOCK: [std::sync::atomic::AtomicU32; TABLES] = [const { std::sync::atomic::AtomicU32::new(0) }; TABLES];
+static TABLES_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The title's persistent tables: 62 global blocks, two frame halves each. A
 /// set of them is a `u128`; more tables would share locks.
 const TABLES: usize = 128;
@@ -2182,6 +2198,8 @@ thread_local! {
     #[cfg(windows)]
     static REWRITE_PREV_PRIO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static LOCKED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+    /// The global block the rewrite under way is of ([`drain_for`]; `u32::MAX`: not said).
+    static REWRITE_BLOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
     static HELD: std::cell::RefCell<Vec<std::sync::RwLockWriteGuard<'static, ()>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -2200,6 +2218,7 @@ impl Rewriting {
 impl Drop for Rewriting {
     fn drop(&mut self) {
         REWRITING.set(false);
+        REWRITE_BLOCK.set(u32::MAX);
         LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
         #[cfg(windows)]
@@ -2248,6 +2267,18 @@ pub(crate) fn table_writing(i: u32) {
     #[cfg(windows)]
     if LOCKED.get() == 0 && priority_mode().peak_priority() > 0 {
         elevate_writer();
+    }
+    let block = REWRITE_BLOCK.get();
+    if block != u32::MAX {
+        let was = TABLE_BLOCK[table].swap(block + 1, std::sync::atomic::Ordering::Relaxed);
+        if was != 0 && was != block + 1 && TABLES_SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                table,
+                blocks = format_args!("{} and {}", was - 1, block),
+                "deferred lists: two global blocks' rewrites wrote one persistent table (with a lock per block they \
+                 could wait for each other's locks: use one lock)"
+            );
+        }
     }
     let _zone = larp_tracy::zone!("global tables: a table's draws being translated leave");
     HELD.with_borrow_mut(|held| {
