@@ -383,7 +383,40 @@ translators every ~1 ms: **shares only, no timing** (this run's FPS/phase number
   The +1 is VODKA's cap on the title's requests (`crates/larp-hle/src/modules/placement.rs` `title_priority_max`:
   +1 on ≤ 12 logical CPUs, `LARP_TITLE_PRIORITY_MAX=<n>|off`). **Inferred:** the title's job pool (109 ms CPU/frame)
   always outranks our translators and ties with the recording threads in tasks, which fits section 4.6's starved
-  recording threads. Cheap A/B, no rebuild: `LARP_TITLE_PRIORITY_MAX=0` (`profile.ps1 -TitlePriorityMax 0`).
+  recording threads. Cheap A/B, no rebuild: `LARP_TITLE_PRIORITY_MAX=0` (`profile.ps1 -TitlePriorityMax 0`); done,
+  4.6.2.
+
+#### 4.6.2 A/B: title job threads at NORMAL (`LARP_TITLE_PRIORITY_MAX=0`), 2026-12-17
+
+Source: A = log `20261217-004220` (default cap +1), B = log `20261217-004645` (cap 0; the first B try, log
+`20261217-004634`, crashed 2 s into boot, below); both `.\.local\profile.ps1 -NoCardTimes -NoProfiler -SampleCpu
+[-TitlePriorityMax 0]`, same build (`knobi="01949fd+dirty"` = code of `b4caa29`), same city spot, ~3 min each, no
+stopping sampler. Scripts: `agg41.py`, `win41.py`, `fitdraws.py` (new: ms/frame fitted against draws/frame over the
+5-s log lines). All measured.
+
+| | A: cap +1 (default) | B: cap 0 |
+|---|---|---|
+| Frames analysed / mean fps / mean draws | 8437 / 46.8 / 6458 | 5910 / 44.7 / 6535 |
+| Fitted ms/frame at 5500 / 6500 / 7500 draws | **19.7 / 21.5 / 23.2** | 20.9 / 22.3 / 23.8 |
+| 99th percentile frame (mean of 5-s lines) | 32.9 ms | 28.7 ms |
+| Render thread: gap / p62 / **worker window** / no task / p64 (ms) | 3.31 / 0.38 / **13.10** / 1.62 / 2.93 | **10.75** / 0.67 / **7.99** / 1.56 / 1.03 |
+| CPU all threads (busy logical CPUs) | 225.7 ms (10.6) | 223.9 ms (10.2) |
+| Title job threads CPU (of it in the gap) | 113.7 (13.9) | 116.7 (**67.9**) |
+| Translators / recording threads / submit | 55.1 / 26.3 / 10.7 | 53.3 / 24.8 / 7.6 |
+
+- With the title's job threads at NORMAL the recording threads get the CPU: **worker window 13.1 → 8.0 ms**. But
+  the job threads' work moves out of the window into the gap (13.9 → 67.9 ms of their CPU there), and the render
+  thread waits for it: **gap 3.3 → 10.8 ms**. Frame ~1 ms/frame slower at equal draws (~−2 fps), 99th percentile
+  a bit better. Total CPU unchanged.
+- **Reading (inferred):** the gap's wait (section 4.5: `NtWaitForSingleObject <- title+0x4e4ba00`) is for the title's
+  job-pool work (the next frame's update/simulation), which by default overlaps the recording window. Priority only
+  chooses which of the two chains waits; the CPU (≈ 224 ms per frame on 12 logical CPUs) is the limit. Confirms
+  lead K's conclusion with the title's own threads: **only less CPU work per frame helps**, and the only part of it
+  VODKA controls is its own (translators ~55 ms, submit ~11, heap feed ≤ 5, layer share of recording ~6).
+- **Crash on the first B try (log `20261217-004634`, `crashes.log` unix time 1797464798 = 23:46:38 UTC):**
+  `unhandled exception 0x80000003` (breakpoint, likely a title assert) at `larp-image-…dll+0x31f50`, on a title
+  thread (stack bottom `title+0x2215eca`, the common start routine), 2 s into boot. First of its kind in
+  `crashes.log`. Possibly the lower cap changes boot timing (inferred, n = 1). **Kept the default +1.**
 
 ---
 
