@@ -62,6 +62,8 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
+/// `LARP_HEAPFEED_METER`: the feed's cost on the title's threads (KNOBI fork).
+pub mod meter;
 
 // Most announcements cover a single range. Spill only when the card's
 // own ranges split a write into more than four pieces.
@@ -215,6 +217,7 @@ static NOT_FED: AtomicBool = AtomicBool::new(false);
 /// the heap is not fed.
 pub fn hooked() {
     HOOKED.store(true, Ordering::Relaxed);
+    meter::init();
 }
 
 /// Whether the heap is fed here (or is to be, once its title buffer is
@@ -1848,6 +1851,9 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
+                    if meter::on() {
+                        meter::add(meter::SMALL, 0, byte_len as u64);
+                    }
                     let scratch_off = append_taken(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
                     let seq = next_seq();
@@ -2440,6 +2446,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
     }
+    let mut _metered = meter::timed(event as usize);
+    _metered.bytes(len as u64);
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = published_range(&RANGE);
@@ -3547,6 +3555,7 @@ pub(crate) fn line(frames: f64) {
     );
     lie_line(frames);
     direct::line(frames);
+    meter::line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer

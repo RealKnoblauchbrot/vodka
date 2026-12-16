@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
-use larp_hle::heapfeed::{self, Event};
+use larp_hle::heapfeed::{self, Event, meter};
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -187,6 +187,7 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
     if !heapfeed::on() {
         return original(address, len);
     }
+    let metered = meter::timed(meter::WRITTEN_BACK);
     if let Some((t, image)) = TABLE.get() {
         if len > 0 {
             heapfeed::written(address, len, Event::WriteBack);
@@ -200,6 +201,7 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
+    drop(metered);
     original(address, len)
 }
 
@@ -1113,6 +1115,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }
+    let mut metered = meter::timed(meter::MATERIAL_BINDING);
     if let Some((t, _)) = TABLE.get() {
         let m = &t.materials;
         // SAFETY: the material and the descriptor the title passed, alive
@@ -1141,11 +1144,14 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
             }
         }
     }
+    metered.pause();
     let result = original(material, ctx, descriptor);
+    metered.resume();
     fence(Ordering::SeqCst);
     if SETTING.load(Ordering::Relaxed) != 0 {
         setters_done(material);
     }
+    drop(metered);
     result
 }
 
@@ -1249,6 +1255,7 @@ extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e
         return original(item, model, a, b, e);
     }
     let result = original(item, model, a, b, e);
+    let _metered = meter::timed(meter::DRAW_PACKET);
     if item != 0
         && let Some((t, _)) = TABLE.get()
     {
@@ -1473,6 +1480,7 @@ extern "system" fn view_finished(vis: usize) -> u64 {
     if vis == 0 {
         return result;
     }
+    let _metered = meter::timed(meter::VIEW_FINISHED);
     let v = &t.view_items;
     // SAFETY: the view the title passed, alive at the return (its finish
     // job goes on with it); the view's list of CPU-path instances, which the
