@@ -331,13 +331,59 @@ paths and `KNOBI_COMMIT=fe2875b`). It is the right build: the log has 36 `CPU by
 - **VODKA's own CPU per frame, ranked:**
   1. translators `larp-list-*` **56.6 ms** (measured; 25% of all CPU; ~8 µs per draw at 7100 draws). No profile of
      these threads yet: they have no Tracy zones and no sampler covered them.
-  2. heap feed on the title's job threads: **not measured**; v4 (`foryou.tracy`, log `20261216-224812`) put
-     35–50% of ~7 job threads' running samples in it; if those 7 are the top title threads here (~65 ms), that is
-     **~20–35 ms** (inferred, thread ids differ per run, wide).
-  3. submit thread **11.3 ms** (measured; ~95% inside the layer by v3).
-  4. the layer's share of the recording threads: ~20–25% (v2 sampler) of 27.2 = **~6 ms** (inferred).
+  2. submit thread **11.3 ms** (measured; ~95% inside the layer by v3).
+  3. the layer's share of the recording threads: ~20–25% (v2 sampler) of 27.2 = **~6 ms** (inferred).
+  4. heap feed on the title's job threads: **≤ ~4.7 ms** (measured 2026-12-17, below). *Corrected:* this line first
+     read "~20–35 ms (inferred from v4's 35–50% of 7 job threads' samples)"; the meter counts every call directly and
+     wins. Why v4's shares were so high is not settled (v4's slow-stop rounds, section 8 J, may have biased them).
   5. audio emulation 7.2 ms (measured; not a frame-path target), DirectStorage ~2.7.
-- Next: profile the translators (sampler mode `xlate`) and meter the heap feed (`LARP_HEAPFEED_METER`), lead J/K.
+
+#### 4.6.1 Translators and heap feed measured (meter build, 2026-12-17)
+
+Source: log `20261217-002819` (2026-12-16 23:28–23:30 UTC; city windows 23:29:37–23:30:33, ~4460 frames, 20.3 ms,
+~6000 draws/frame; short run), `.\.local\profile.ps1 -NoCardTimes -NoProfiler -SampleXlate -HeapfeedMeter`, build
+`target	racy` mark `knobi="01949fd+dirty"` = the code of `b4caa29` (committed right after the build). Scripts:
+`python .local\perfdatarame-analysisgg42.py <log> 35` and `agg41.py <log>`. `-SampleXlate` stops the six
+translators every ~1 ms: **shares only, no timing** (this run's FPS/phase numbers are not comparable).
+
+- **Heap feed (measured, `LARP_HEAPFEED_METER`, wall time inside = upper bound of CPU):** 6393 announcements and
+  **29.7 MB per frame**; **3.26 ms/frame inside `heapfeed::written`** (cache write-backs 6129 calls 17.5 MB 2.45 ms,
+  0.40 µs each; transient releases 93 calls 12.2 MB 0.76 ms, 8.2 µs each; rest ≤ 0.03 ms). The hooks' own parts
+  (title function excluded): material bind 0.97 ms (4919 calls, 0.20 µs), draw packet 0.35 ms (incl. its
+  write-back), cache write-back hook 0.14 ms beyond its `written`. **Total ≤ ~4.7 ms/frame, ~4% of the title
+  threads' 109 ms.** Not the lever it looked like (section 8 J, v4 bullet, corrected).
+- **Translators (measured CPU 52.8 ms/frame, `larp-list` group, same windows; 100k samples):** running 48.2% of
+  samples, the rest parked waiting for work (`thin::start` idle wait 47.4%) or on the `draw::State::bind` mutex
+  (3.3%). Running samples by module: vodka.exe 74%, **AMD driver `amdxc64.dll` 19% (~10 ms/frame**; the command
+  recording itself; export names like `GetSettingsBlobsAll` are only the nearest export, no driver symbols), D3D12Core 3%.
+  Top places (share of running samples → ms/frame of the 52.8, inferred: samples ∝ CPU):
+
+  | Place | share | ms/frame |
+  |---|---|---|
+  | `draw::State::bind` (self) | 12.2% | **6.5** |
+  | `draw::State::stage_lists` | 8.6% | **4.6** |
+  | `draw::State::promoted_table_view_slot` | 6.7% | **3.5** |
+  | `descriptor::stage::quick` | 3.1% | 1.6 |
+  | `draw::State::promoted_bundle_slot` | 2.7% | 1.4 |
+  | `draw::stand` closures 2/6 | 3.3% | 1.7 |
+  | driver from `allocators::open` (`HostList::open_side`) | ~2.6% | ~1.4 |
+  | `draw::readable`, `execute_indirect`, `stage::take_entry`, `list_entry`, `take_placed`, `Seen::ready` | ~10% | ~5.3 |
+
+  So **bind + stage_lists + the promoted slots ≈ 16 ms/frame** of translator CPU: the per-draw core of
+  translation (~0.9 µs self in `bind` per draw at ~7000 draws). That, not the heap feed, is the biggest cut target.
+  These functions are large with much inlined: the next step is a line-level profile (sampler places by source
+  line through the PDB) before changing code.
+- **`bind`'s mutex (measured as a wait, located by reading code):** the waits `lock_contended <- draw::State::bind`
+  are the once-per-frame heap pass in `view_shifts` (`crates/larp-gpu/src/draw.rs` ~l.6363, `WHOLE_PASS`):
+  every translator reaching a list's first use while one runs the pass blocks until it ends. 3.3% of samples ×
+  6 threads × 20.3 ms ≈ **~4 ms thread time per frame** (inferred), wait not CPU.
+- **Priorities (measured snapshot, `CPU by thread, scheduling priority now`):** title job threads **+1**
+  (ABOVE_NORMAL), translators **0**, recording threads 0 outside tasks (+1 inside, `LARP_SUBRENDER_BOOST_PRIORITY`),
+  render thread +1, the title's submit thread **15** (TIME_CRITICAL, the title's own request: the cap keeps ≥ 15).
+  The +1 is VODKA's cap on the title's requests (`crates/larp-hle/src/modules/placement.rs` `title_priority_max`:
+  +1 on ≤ 12 logical CPUs, `LARP_TITLE_PRIORITY_MAX=<n>|off`). **Inferred:** the title's job pool (109 ms CPU/frame)
+  always outranks our translators and ties with the recording threads in tasks, which fits section 4.6's starved
+  recording threads. Cheap A/B, no rebuild: `LARP_TITLE_PRIORITY_MAX=0` (`profile.ps1 -TitlePriorityMax 0`).
 
 ---
 
@@ -525,11 +571,13 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   waiting thread takes ~1 ms when every core is busy (it must run to stop), rounds stretched to 40–70 ms, so samples
   fell outside the gap they were booked to (worker samples 10× fewer than v3). What holds regardless of timing:
   - ~7 title job threads (idle in `NtWaitForSingleObject <- title+0x221c300` / `<- title+0x4da2800`, running title
-    code `+0x35a3d00…+0x35a4a00`) spend **35–50% of their running samples in the layer's heap feed**:
+    code `+0x35a3d00…+0x35a4a00`) spend **35–50% of their running samples in the layer's heap feed** (*corrected
+    2026-12-17: the heap feed meter measures ≤ ~4.7 ms/frame in total, ~4% of the title threads' CPU, section
+    4.6.1; these shares were biased or covered few threads*):
     `heapfeed::written` (self 14–30%), `larp_read_in_place_avx2_at` (8–26%), `heap_events::written_back`/
     `view_finished`. That is the copy of every range the title announces written (write-back) into upload memory,
     on the title's own thread (`crates/larp-gpu/src/heapfeed.rs`, `apps/larp/src/heap_events.rs`; memory is not
-    write-combined, `xmem.rs` drops it). Candidate lever for "less CPU per frame" (lead K's conclusion).
+    write-combined, `xmem.rs` drops it). ~~Candidate lever for "less CPU per frame"~~: too small (4.6.1).
   - Thread running title `+0x5054xxx` (waits `+0x225100`); one thread in layer resource creation
     (`pieces::create_buffer`, `pieces::State::meeting`, descriptor staging, `host::read_to`); two threads started in
     a host module (`0x7ff9aec53e10`).
