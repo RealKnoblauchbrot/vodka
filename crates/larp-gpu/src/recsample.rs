@@ -42,6 +42,12 @@
 //! core is busy, so not all at once) for where they run and wait.
 //! `LARP_SAMPLE_RECORDERS=cpu` counts the CPU time alone and stops no
 //! thread.
+//!
+//! `LARP_SAMPLE_RECORDERS=xlate` counts the CPU time as `cpu` does and
+//! samples only the layer's translator threads (`larp-list-*`,
+//! [`translator_thread`]), all of them in every round, by the render
+//! thread's part of the frame: where the layer's largest CPU consumer
+//! spends it. It stops those threads (shares, not timing).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -61,7 +67,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadPriority, OpenThread, ResumeThread,
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
@@ -108,6 +114,8 @@ const OTHER: u8 = 3;
 /// Not stored: a sample of a recording thread outside a task, taken in
 /// turn with the other title threads (`all`).
 const OUT_OF_TASK: u8 = 4;
+/// A translator thread of the layer's (`xlate`): sampled in every round.
+const XLATE: u8 = 5;
 /// Threads outside the render, submit and task-running ones sampled a
 /// round (`all`). A stop of a waiting thread can take a millisecond when
 /// every core is busy (the thread must run to stop): after one, the turns
@@ -169,7 +177,7 @@ pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_SAMPLE_RECORDERS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "all" | "cpu"))
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "all" | "cpu" | "xlate"))
     })
 }
 
@@ -179,8 +187,26 @@ pub fn all() -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     *ALL.get_or_init(|| {
         std::env::var("LARP_SAMPLE_RECORDERS")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("all") || v.trim().eq_ignore_ascii_case("cpu"))
+            .is_ok_and(|v| ["all", "cpu", "xlate"].iter().any(|m| v.trim().eq_ignore_ascii_case(m)))
     })
+}
+
+/// Whether `LARP_SAMPLE_RECORDERS=xlate` asks for the translator threads
+/// alone to be sampled (with every thread's CPU time counted).
+pub fn xlate() -> bool {
+    static XLATE_ONLY: OnceLock<bool> = OnceLock::new();
+    *XLATE_ONLY.get_or_init(|| std::env::var("LARP_SAMPLE_RECORDERS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("xlate")))
+}
+
+/// A translator thread of the layer's starts (`xlate`): it gets a slot and
+/// is sampled in every round.
+pub fn translator_thread() {
+    if !xlate() || mine().is_some() {
+        return;
+    }
+    if claim(XLATE).is_none() {
+        FULL.fetch_add(1, Relaxed);
+    }
 }
 
 /// Whether threads are stopped to be sampled: not with
@@ -423,7 +449,8 @@ fn run() {
             }
             continue;
         }
-        if all && Instant::now() >= turns_after {
+        let only_xlate = xlate();
+        if all && !only_xlate && Instant::now() >= turns_after {
             let mut n = 0;
             for k in 0..MOST {
                 let i = (turn + k) % MOST;
@@ -452,6 +479,10 @@ fn run() {
             let role = slot.role.load(Relaxed);
             let in_turn = picked.contains(&i);
             if role == OTHER && !in_turn {
+                continue;
+            }
+            // `xlate`: the translator threads alone are stopped.
+            if only_xlate != (role == XLATE) {
                 continue;
             }
             if handles[i].is_null() {
@@ -510,7 +541,7 @@ fn run() {
                     let callers = callers(&stack[..copied / 8], (exe, exe_end), (title, title + title_size));
                     // A thread sampled in turn: the render thread's part
                     // once the stop is over (a stop can take long).
-                    let part = if in_turn { render_part(tasks_running) as u8 } else { part };
+                    let part = if in_turn || role == XLATE { render_part(tasks_running) as u8 } else { part };
                     samples.push(Sample { rip, callers, role: kind, part, slot: i as u8 });
                 }
                 None if kind == WORKER => missed += 1,
@@ -526,6 +557,13 @@ fn run() {
         report(&of(WORKER), idle, missed, exe_range, title_range, &mut modules, &mut names);
         report_parts("render thread", &RENDER_PARTS, &of(RENDER), exe_range, title_range, &mut modules, &mut names);
         report_parts("submit thread", &SUBMIT_PARTS, &of(SUBMIT), exe_range, title_range, &mut modules, &mut names);
+        let translators = of(XLATE);
+        if !translators.is_empty() {
+            report_parts("translator threads", &RENDER_PARTS, &translators, exe_range, title_range, &mut modules, &mut names);
+            // The same samples as one part, with more places.
+            let whole: Vec<Sample> = translators.iter().map(|s| Sample { part: 0, ..*s }).collect();
+            report_whole("translator threads", &whole, exe_range, title_range, &mut modules, &mut names);
+        }
         if all {
             cpu.report(title_range, &mut modules);
             report_turns(&samples, &handles, exe_range, title_range, &mut labels, &mut modules, &mut names);
@@ -738,6 +776,24 @@ impl Cpu {
             .collect::<Vec<_>>()
             .join("; ");
         tracing::info!("CPU by thread, ms per frame (between frames/phase 62/workers in tasks/no task/phase 64): {line}");
+        // Each listed thread's scheduling priority now (a recording thread's
+        // changes per task: read as a snapshot).
+        let by_label: HashMap<&str, i32> = self
+            .threads
+            .values()
+            .filter_map(|c| {
+                let (label, _) = c.label.as_ref()?;
+                // SAFETY: our handle, opened with query rights.
+                Some((label.as_str(), unsafe { GetThreadPriority(c.handle) }))
+            })
+            .collect();
+        let line = rows
+            .iter()
+            .take(32)
+            .map(|(label, _, _)| format!("{label} {}", by_label.get(label.as_str()).copied().unwrap_or(i32::MIN)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tracing::info!("CPU by thread, scheduling priority now: {line}");
     }
 }
 
@@ -769,7 +825,7 @@ fn thread_label(
     query: Option<QueryInformation>,
     modules: &mut HashMap<usize, String>,
 ) -> (String, String) {
-    if let Some(i) = SLOTS.iter().position(|s| s.tid.load(Relaxed) == tid as usize) {
+    if let Some(i) = SLOTS.iter().position(|s| s.tid.load(Relaxed) == tid as usize && s.role.load(Relaxed) != XLATE) {
         let group = match SLOTS[i].role.load(Relaxed) {
             WORKER => "recording threads",
             RENDER => "render thread",
@@ -1040,6 +1096,45 @@ fn report_parts(
             sorted(&by_place, 16)
         );
     }
+}
+
+/// The samples of `what` as a whole: running vs waiting, then by module
+/// and by place (the top 30), running places apart from waits.
+fn report_whole(
+    what: &str,
+    samples: &[Sample],
+    exe: (usize, usize),
+    title: (usize, usize),
+    modules: &mut HashMap<usize, String>,
+    names: &mut HashMap<usize, (String, usize)>,
+) {
+    let n = samples.len() as f64;
+    let mut by_module: HashMap<String, u64> = HashMap::new();
+    let mut ran: HashMap<String, u64> = HashMap::new();
+    let mut waited: HashMap<String, u64> = HashMap::new();
+    for s in samples {
+        let (module, place) = place_of(s, exe, title, modules, names);
+        *by_module.entry(module).or_default() += 1;
+        if waiting(s, exe, title, names) {
+            *waited.entry(place).or_default() += 1;
+        } else {
+            *ran.entry(place).or_default() += 1;
+        }
+    }
+    let sorted = |map: &HashMap<String, u64>, top: usize| {
+        let mut v: Vec<_> = map.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        v.into_iter().take(top).map(|(name, c)| format!("{name} {:.1}%", 100.0 * *c as f64 / n)).collect::<Vec<_>>().join("; ")
+    };
+    let running = ran.values().sum::<u64>() as f64;
+    tracing::info!(
+        "{what} sampled as a whole: {} samples, running {:.1}%; by module: {}",
+        samples.len(),
+        100.0 * running / n.max(1.0),
+        sorted(&by_module, 8)
+    );
+    tracing::info!("{what} sampled as a whole, running in (% of all samples): {}", sorted(&ran, 30));
+    tracing::info!("{what} sampled as a whole, waiting in (% of all samples): {}", sorted(&waited, 8));
 }
 
 /// Whether a sample outside the title and vodka.exe sits in a wait of the

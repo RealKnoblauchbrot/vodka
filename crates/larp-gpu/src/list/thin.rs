@@ -1767,6 +1767,7 @@ fn start() {
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
+            crate::recsample::translator_thread();
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
             if fast_cores {
