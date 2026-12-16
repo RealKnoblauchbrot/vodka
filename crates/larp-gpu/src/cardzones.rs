@@ -204,6 +204,41 @@ struct Marks {
 // SAFETY: the pointer is into a mapped buffer the struct owns.
 unsafe impl Send for Marks {}
 
+/// The timestamps of host lists that went, for another list's first mark
+/// ([`marked`]). Making them is a query heap and a committed buffer, 1 to
+/// 7 ms on the AMD driver, and host lists come and go a few times a frame
+/// (a list a submission did not run, or one past the idle lists' bytes, is
+/// let go): without these a profiled run spent most of its lists' resets
+/// making them.
+struct SpareStamps(Vec<Stamps>);
+// SAFETY: as for `Marks`: each pointer is into a mapped buffer its
+// `Stamps` owns.
+unsafe impl Send for SpareStamps {}
+static SPARE_STAMPS: Mutex<SpareStamps> = Mutex::new(SpareStamps(Vec::new()));
+/// Spare timestamps kept at most.
+const SPARE_STAMPS_MOST: usize = 256;
+
+/// Spare timestamps of `count`, if any are kept.
+fn spare_stamps(count: u32) -> Option<Stamps> {
+    let mut spare = SPARE_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = spare.0.iter().rposition(|s| s.count == count)?;
+    Some(spare.0.swap_remove(at))
+}
+
+impl Drop for OnList {
+    fn drop(&mut self) {
+        // The list has run (or never will): nothing writes its timestamps
+        // any more, and what landed was read.
+        let stamps = self.marks.get_mut().unwrap_or_else(|e| e.into_inner()).stamps.take();
+        if let Some(stamps) = stamps {
+            let mut spare = SPARE_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.0.len() < SPARE_STAMPS_MOST {
+                spare.0.push(stamps);
+            }
+        }
+    }
+}
+
 /// A host list's marks.
 #[derive(Default)]
 pub(crate) struct OnList {
@@ -300,7 +335,8 @@ fn marked(
     if m.marks.is_empty() {
         m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            let count = limit() as u32 + 2;
+            m.stamps = spare_stamps(count).or_else(|| stamps(count));
             m.on = m.stamps.is_some();
         }
     }
