@@ -235,9 +235,9 @@ Per-frame split of the render thread's loop (Tracy: render thread = the one reco
   `fix4` 50% / 45% / ~5% (= 12.7% and 11.3% of wall time). The submit step is the layer's serial work on one title thread:
   per list `steps of a list` (refreshes and copies of title memory), `small_send`, `submit: preludes`, host calls,
   texture/pieces/object sends (of it ~49 `host list made`/frame in `fix1`, gone since `5baedb5`). Every ms it holds a
-  list is a ms the GPU may wait. (The submit zones do not nest: `execute_late: join the line` and the `submit: ...`
-  stages interrupt `the title's ExecuteCommandLists`, so the ~7 ms/frame once read off the ECL zone alone was too low:
-  in `lockA` ECL 8.1 + join 7.1 + stages ≈ 19 ms/frame, see the v3 results below.)
+  list is a ms the GPU may wait. (The ~7 ms/frame read off the ECL zone is only part of the submit thread's time in
+  `ExecuteCommandLists`: `thin::submitted` runs before that zone opens and has none, ~11.6 ms/frame in `lockA`;
+  lead K.)
 - Wake chain after the GPU finishes a frame (`fix1`): fence thread wakes 0.16 ms, flights landed 0.24, render thread
   runs again 0.56 (median; p90 2.2).
 - **The render thread hardly works (sampler v3, lead J; `lockA`, log `20261216-220920`, 35k samples/thread, city
@@ -460,10 +460,9 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
 - **Facts:** section 4.5: half of the GPU's idle time (`fix4`) falls while the title's submit thread is inside the layer's
   submit step. Work there per list: deferred steps (refreshes/copies of title memory), preludes, small sends,
   texture/pieces/object sends, host calls (`crates/larp-gpu/src/host.rs` `run_deferred`, `small_send`, `submit`).
-  v3 (section 4.5): the submit thread is ~87% busy inside ECL, ~19 ms/frame: ~5 ms waiting in `thin::submitted` for
-  translation of the lists just submitted (`crates/larp-gpu/src/list/thin.rs`), ~12–13 ms CPU work (inline translation
-  it steals, the submit step, ~2 ms AMD driver). Two halves: translation not finished at submit (translator threads
-  late or starved?) and the submit step itself.
+  v3 (section 4.5): the submit thread is ~87% busy inside ECL, ~19 ms/frame: ~5 ms of it waiting in `thin::submitted`
+  for translation of the lists just submitted (`crates/larp-gpu/src/list/thin.rs`), the rest CPU work (inline
+  translation it steals, the submit step, ~2 ms AMD driver). Split by place in the measurement below.
 - **Ideas:** move per-list preparation that does not depend on submission order to the list's close (translator threads)
   so that the submit only sends; send the first lists of a submission before preparing the rest (`LARP_SEND_AS_PREPARED`
   exists: check what it already does, log line `send as prepared`); measure per-zone cost with the v3 sampler's submit-thread
