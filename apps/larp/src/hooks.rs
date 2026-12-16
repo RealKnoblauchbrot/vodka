@@ -1441,12 +1441,14 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
 /// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// binds that took the lock, those of them that found another thread
+/// holding it, binds of an unwritten block inside a rewrite (a setter's,
+/// or the block's own), and of the waits those that found their block
+/// written after it and those that did not.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -1474,10 +1476,18 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    let is_written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+    };
+    let written = is_written();
     if written || GLOBAL_TABLE_INSIDE.get() {
+        if !written {
+            // A block's setter bound another block not written this frame:
+            // that one is rewritten inside this rewrite, under its lock.
+            GLOBAL_TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
@@ -1492,11 +1502,25 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            let _zone = larp_tracy::zone!("global tables: another thread's rewrite waited for");
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            let held = {
+                let _zone = larp_tracy::zone!("global tables: another thread's rewrite waited for");
+                GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            };
+            // Whether the wait was for this block's rewrite (it is written
+            // now) or another block's (a lock per block would not have
+            // waited).
+            GLOBAL_TABLE_COUNTS[if is_written() { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+            held
         }
     };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let first = GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if first.is_multiple_of(2048) {
+        let [_, waited, nested, same, other] = GLOBAL_TABLE_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        tracing::info!(
+            "global tables: {first} first binds took the lock, {waited} found another thread in a rewrite ({same} of \
+             them for the same block, {other} for another block); {nested} binds of an unwritten block inside a rewrite"
+        );
+    }
     let rewrite = larp_tracy::zone!("global tables: the title rewrites a block's table");
     // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
     // are kept from the draws being translated until it ends. Under the lock

@@ -575,13 +575,21 @@ impl Drop for HostLease {
         let sent = *self.sent.get_mut();
         debug_assert!(ran || !sent, "submitted host dropped before recycle");
         let Some(host) = self.host.take() else { return };
-        if !ran && (sent || !*self.reclaimable.get_mut()) {
+        // Upstream keeps a reclaimable list that did not run (an unused
+        // placeholder); the count says how many stay that way.
+        let unused = !ran && !sent && *self.reclaimable.get_mut();
+        if !ran && !unused {
+            dropped(DROPPED_NOT_RUN);
             return reap(host);
         }
         if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            dropped(DROPPED_FULL);
             return reap(host);
+        }
+        if unused {
+            dropped(KEPT_UNUSED);
         }
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
@@ -612,8 +620,32 @@ impl Drop for HostLease {
             drop(idle);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            dropped(DROPPED_FULL);
             reap(host);
         }
+    }
+}
+
+/// What became of host lists whose last lease went ([`HostLease`]), by
+/// kind: dropped as recorded and not run, dropped with the idle pool full,
+/// kept though not run (an unused placeholder). The ones that ran and were
+/// kept are not counted.
+const DROPPED_NOT_RUN: usize = 0;
+const DROPPED_FULL: usize = 1;
+const KEPT_UNUSED: usize = 2;
+static DROPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Counts one of [`DROPPED`]; every 4096 of them a log line.
+fn dropped(kind: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DROPPED[kind].fetch_add(1, Relaxed);
+    static ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if (ALL.fetch_add(1, Relaxed) + 1).is_multiple_of(4096) {
+        let [not_run, full, unused] = [0, 1, 2].map(|i| DROPPED[i].load(Relaxed));
+        tracing::info!(
+            "host lists let go so far: {not_run} dropped as recorded and not run, {full} dropped with the idle pool \
+             full, {unused} kept though not run (unused placeholders)"
+        );
     }
 }
 
