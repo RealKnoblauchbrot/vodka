@@ -10,6 +10,14 @@
 //! the driver and the other host modules (by name; ntdll's by export, where
 //! the waits and locks are). The lines go to the log and the profiler.
 //!
+//! A sample outside the title and vodka.exe (a wait, a kernel call) is
+//! credited to who made it: while the thread is stopped, [`STACK`] bytes
+//! above its stack pointer are copied (`ReadProcessMemory`, which fails
+//! instead of faulting); afterwards the copy is searched for return
+//! addresses into vodka.exe and the title (a value there right after a call
+//! instruction), and the first two of ours and the first of the title's
+//! name the caller.
+//!
 //! Nothing that can take a lock (allocation, the symbol engine) runs while
 //! a thread is stopped: the stopped thread could hold it.
 
@@ -20,8 +28,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS, SYMOPT_UNDNAME,
-    SymFromAddrW, SymInitializeW, SymSetOptions,
+    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS,
+    SYMOPT_UNDNAME, SymFromAddrW, SymInitializeW, SymLoadModuleExW, SymSetOptions, SymSetSearchPathW,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
@@ -40,6 +48,10 @@ const PERIOD: Duration = Duration::from_millis(1);
 const REPORT: Duration = Duration::from_secs(10);
 /// Functions named per report.
 const TOP: usize = 14;
+/// Stack bytes copied above a stopped thread's stack pointer.
+const STACK: usize = 4096;
+/// Callers kept per sample: ours, then the title's.
+const OURS: usize = 2;
 
 struct Slot {
     tid: AtomicUsize,
@@ -108,20 +120,45 @@ pub fn busy(title_base: usize, running: bool) {
 }
 
 fn run() {
-    // SAFETY: the symbol engine is used by this thread only.
-    unsafe {
-        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
-        SymInitializeW(GetCurrentProcess(), std::ptr::null(), 1);
-    }
     // SAFETY: plain query.
     let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
     let exe_end = exe + image_size(exe);
+    let exe_path = {
+        let mut path = [0u16; 1024];
+        // SAFETY: our buffer; the null module is the process's exe.
+        let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), path.as_mut_ptr(), path.len() as u32) } as usize;
+        path[..n].to_vec()
+    };
+    let exe_dir: Vec<u16> = {
+        let cut = exe_path.iter().rposition(|&c| c == u16::from(b'\\')).unwrap_or(0);
+        exe_path[..cut].iter().copied().chain([0]).collect()
+    };
+    let exe_path_z: Vec<u16> = exe_path.iter().copied().chain([0]).collect();
+    // SAFETY: the symbol engine is used by this thread only; our strings.
+    let loaded = unsafe {
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymInitializeW(GetCurrentProcess(), exe_dir.as_ptr(), 1);
+        SymSetSearchPathW(GetCurrentProcess(), exe_dir.as_ptr());
+        SymLoadModuleExW(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            exe_path_z.as_ptr(),
+            std::ptr::null(),
+            exe as u64,
+            (exe_end - exe) as u32,
+            std::ptr::null(),
+            0,
+        )
+    };
+    let probe = function_of(run as fn() as usize + 16, &mut HashMap::new()).0;
+    tracing::info!(loaded = format_args!("{loaded:#x}"), probe = %probe, "recording-thread sampler: vodka.exe symbols (probe should read a recsample function)");
     let (title, title_size) = *TITLE.get().unwrap_or(&(0, 0));
     tracing::info!(title = format_args!("{title:#x}+{title_size:#x}"), "recording-thread sampler on (LARP_SAMPLE_RECORDERS)");
 
     // Kept for the process's life.
     let mut handles: [HANDLE; MOST] = [std::ptr::null_mut(); MOST];
-    let mut samples: Vec<usize> = Vec::with_capacity(1 << 16);
+    let mut samples: Vec<Sample> = Vec::with_capacity(1 << 16);
+    let mut stack = vec![0usize; STACK / 8];
     let (mut idle, mut missed) = (0u64, 0u64);
     let mut last = Instant::now();
     let mut modules: HashMap<usize, String> = HashMap::new();
@@ -148,19 +185,34 @@ fn run() {
             }
             let mut context: CONTEXT = unsafe { std::mem::zeroed() };
             context.ContextFlags = CONTEXT_CONTROL_AMD64;
-            // SAFETY: our handle; nothing between suspend and resume takes a
-            // lock or allocates.
+            let mut copied = 0usize;
+            // SAFETY: our handle and buffer; nothing between suspend and
+            // resume takes a lock or allocates (ReadProcessMemory is a plain
+            // system call into this process's memory).
             let rip = unsafe {
                 if SuspendThread(handles[i]) == u32::MAX {
                     None
                 } else {
                     let got = GetThreadContext(handles[i], &mut context) != 0;
+                    let rip = context.Rip as usize;
+                    if got && !(title..title + title_size).contains(&rip) && !(exe..exe_end).contains(&rip) {
+                        ReadProcessMemory(
+                            GetCurrentProcess(),
+                            context.Rsp as usize as *const core::ffi::c_void,
+                            stack.as_mut_ptr().cast(),
+                            STACK,
+                            &mut copied,
+                        );
+                    }
                     ResumeThread(handles[i]);
-                    got.then_some(context.Rip as usize)
+                    got.then_some(rip)
                 }
             };
             match rip {
-                Some(rip) => samples.push(rip),
+                Some(rip) => {
+                    let callers = callers(&stack[..copied / 8], (exe, exe_end), (title, title + title_size));
+                    samples.push(Sample { rip, callers });
+                }
                 None => missed += 1,
             }
         }
@@ -173,6 +225,52 @@ fn run() {
         idle = 0;
         missed = 0;
     }
+}
+
+/// One sample: where the thread was, and (outside the title and
+/// vodka.exe) who called: up to [`OURS`] return addresses into vodka.exe,
+/// then one into the title (0 where none was found).
+struct Sample {
+    rip: usize,
+    callers: [usize; OURS + 1],
+}
+
+/// Whether the bytes before `at` end in a call instruction: `call rel32`,
+/// `call [rip+disp32]`, or `call r/m` of 2, 3 or 7 bytes. Read through
+/// `ReadProcessMemory`, so an unreadable page is a no.
+fn after_call(at: usize) -> bool {
+    let mut b = [0u8; 8];
+    let mut read = 0usize;
+    // SAFETY: our buffer; the read fails instead of faulting.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), (at - 8) as *const core::ffi::c_void, b.as_mut_ptr().cast(), 8, &mut read)
+    } != 0;
+    if !ok || read != 8 {
+        return false;
+    }
+    let back = |n: usize| b[8 - n];
+    back(5) == 0xE8
+        || (back(6) == 0xFF && back(5) == 0x15)
+        || (back(2) == 0xFF && (back(1) >> 3) & 7 == 2 && back(1) >> 6 == 3)
+        || (back(3) == 0xFF && (back(2) >> 3) & 7 == 2)
+        || (back(7) == 0xFF && (back(6) >> 3) & 7 == 2)
+}
+
+/// The callers found in a copied stack, nearest first; the search ends at
+/// the first of the title's (what is above it called the title).
+fn callers(stack: &[usize], exe: (usize, usize), title: (usize, usize)) -> [usize; OURS + 1] {
+    let mut found = [0usize; OURS + 1];
+    let mut ours = 0;
+    for &value in stack {
+        if ours < OURS && (exe.0 + 8..exe.1).contains(&value) && after_call(value) {
+            found[ours] = value;
+            ours += 1;
+        } else if found[OURS] == 0 && (title.0 + 8..title.1).contains(&value) && after_call(value) {
+            found[OURS] = value;
+            break;
+        }
+    }
+    found
 }
 
 /// The module `rip` is in, by file name.
@@ -231,7 +329,7 @@ fn function_of(rip: usize, names: &mut HashMap<usize, (String, usize)>) -> (Stri
 }
 
 fn report(
-    samples: &[usize],
+    samples: &[Sample],
     idle: u64,
     missed: u64,
     exe: (usize, usize),
@@ -247,7 +345,8 @@ fn report(
     let mut by_vodka: HashMap<String, u64> = HashMap::new();
     let mut by_host_fn: HashMap<String, u64> = HashMap::new();
     let mut by_title: HashMap<usize, u64> = HashMap::new();
-    for &rip in samples {
+    let mut by_chain: HashMap<String, u64> = HashMap::new();
+    for &Sample { rip, callers } in samples {
         if (title.0..title.1).contains(&rip) {
             *by_module.entry("title".into()).or_default() += 1;
             *by_title.entry((rip - title.0) & !0xFF).or_default() += 1;
@@ -257,7 +356,17 @@ fn report(
         } else {
             let module = module_of(rip, modules);
             let (function, _) = function_of(rip, names);
-            *by_host_fn.entry(format!("{module}!{function}")).or_default() += 1;
+            let here = format!("{module}!{function}");
+            let mut chain = here.clone();
+            for &at in callers[..OURS].iter().filter(|&&at| at != 0) {
+                chain.push_str(" <- ");
+                chain.push_str(&function_of(at, names).0);
+            }
+            if callers[OURS] != 0 {
+                chain.push_str(&format!(" <- title+{:#x}", (callers[OURS] - title.0) & !0xFF));
+            }
+            *by_chain.entry(chain).or_default() += 1;
+            *by_host_fn.entry(here).or_default() += 1;
             *by_module.entry(module).or_default() += 1;
         }
     }
@@ -279,6 +388,7 @@ fn report(
     );
     tracing::info!("recording threads sampled: vodka.exe by function: {}", sorted(&by_vodka, TOP));
     tracing::info!("recording threads sampled: host modules by function: {}", sorted(&by_host_fn, TOP));
+    tracing::info!("recording threads sampled: host calls by caller: {}", sorted(&by_chain, 20));
     let mut hot: Vec<_> = by_title.iter().collect();
     hot.sort_by(|a, b| b.1.cmp(a.1));
     let hot = hot
@@ -289,4 +399,34 @@ fn report(
         .join("; ");
     tracing::info!("recording threads sampled: title by 256-byte block: {hot}");
     larp_tracy::message!("recording threads: title {title_pct:.0}%, vodka.exe {vodka_pct:.0}%");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_return_address_follows_a_call() {
+        // nop x3, call rel32, then the return address; a ret-less run of nops.
+        let code: [u8; 16] = [0x90, 0x90, 0x90, 0xE8, 1, 2, 3, 4, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+        let base = code.as_ptr() as usize;
+        assert!(after_call(base + 8));
+        assert!(!after_call(base + 16));
+        // call [rip+disp32]: FF 15 + 4 bytes.
+        let code2: [u8; 8] = [0x90, 0x90, 0xFF, 0x15, 1, 2, 3, 4];
+        assert!(after_call(code2.as_ptr() as usize + 8));
+    }
+
+    #[test]
+    fn callers_take_ours_first_then_the_titles() {
+        let ours: [u8; 16] = [0x90, 0x90, 0x90, 0xE8, 1, 2, 3, 4, 0x90, 0x90, 0x90, 0xE8, 1, 2, 3, 4];
+        let theirs: [u8; 16] = [0x90, 0x90, 0x90, 0xE8, 1, 2, 3, 4, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+        let (o, t) = (ours.as_ptr() as usize, theirs.as_ptr() as usize);
+        // Two of ours, then the title's; a value not after a call is skipped.
+        let stack = [12345usize, o + 8, o + 9, o + 16, t + 8, 0];
+        assert_eq!(callers(&stack, (o, o + 17), (t, t + 16)), [o + 8, o + 16, t + 8]);
+        // The search ends at the title's frame: what is above it called the title.
+        let stack = [o + 8, t + 8, o + 16];
+        assert_eq!(callers(&stack, (o, o + 17), (t, t + 16)), [o + 8, 0, t + 8]);
+    }
 }
