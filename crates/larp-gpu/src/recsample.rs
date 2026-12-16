@@ -40,6 +40,8 @@
 //! ([`title_thread`]): a few of those, and of the recording threads outside
 //! a task, are sampled in turn each round (a stop takes long when every
 //! core is busy, so not all at once) for where they run and wait.
+//! `LARP_SAMPLE_RECORDERS=cpu` counts the CPU time alone and stops no
+//! thread.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -167,15 +169,26 @@ pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_SAMPLE_RECORDERS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "all"))
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "all" | "cpu"))
     })
 }
 
-/// Whether `LARP_SAMPLE_RECORDERS=all` asks for the other title threads
-/// too (v4).
+/// Whether `LARP_SAMPLE_RECORDERS=all` or `=cpu` asks for every thread's
+/// CPU time (v4.1).
 pub fn all() -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
-    *ALL.get_or_init(|| std::env::var("LARP_SAMPLE_RECORDERS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all")))
+    *ALL.get_or_init(|| {
+        std::env::var("LARP_SAMPLE_RECORDERS")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("all") || v.trim().eq_ignore_ascii_case("cpu"))
+    })
+}
+
+/// Whether threads are stopped to be sampled: not with
+/// `LARP_SAMPLE_RECORDERS=cpu`, which only counts the threads' CPU time (a
+/// stop disturbs the timing it measures: phase 64 grows with the sampler).
+fn stops() -> bool {
+    static STOPS: OnceLock<bool> = OnceLock::new();
+    *STOPS.get_or_init(|| !std::env::var("LARP_SAMPLE_RECORDERS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("cpu")))
 }
 
 /// A title image's thread starts, at its routine `start` (`all`): it gets a
@@ -402,6 +415,13 @@ fn run() {
         let mut picked = [usize::MAX; TURNS];
         if all {
             cpu.round(render_part(tasks_running));
+        }
+        if !stops() {
+            if last.elapsed() >= REPORT {
+                last = Instant::now();
+                cpu.report((title, title + title_size), &mut modules);
+            }
+            continue;
         }
         if all && Instant::now() >= turns_after {
             let mut n = 0;
