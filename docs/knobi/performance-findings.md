@@ -439,9 +439,7 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
 
 ### J. Render-thread and submit-thread sampler (v3) — **finds the 4.5–5 ms the render thread works alone**
 
-- **Status:** done, commit `882039b` on branch `sampler3` (worktree `..\vodka-sampler3`, own `target\tracy`; run with
-  `.\.local\profile.ps1 -Bin ..\vodka-sampler3\target\tracy -NoCardTimes -SampleRecorders`), not yet in `fork`.
-  First runs `lockA`/`lockB`: results in section 4.5 (render thread hardly works; gap = wait for another title
+- **Status:** done, in `fork` as `b5fcf16` (`profile.ps1 -SampleRecorders`). First runs `lockA`/`lockB`: results in section 4.5 (render thread hardly works; gap = wait for another title
   thread; submit thread ~87% busy in the layer). Same switch
   `LARP_SAMPLE_RECORDERS=1`: besides the workers in tasks, the render thread (registers at phase 62/64,
   `apps/larp/src/hooks.rs` `phase_invoke`) and the submit thread (registers at its first present; `queue.rs`
@@ -450,10 +448,16 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   after phase 62 with no worker in a task / phase 64`, `submit thread sampled ...; by part: outside the layer's calls /
   inside ExecuteCommandLists / inside the present / inside a frame event wait`, then per part the modules and the top
   places (title block, vodka.exe function, or host function with callers).
-- **Next (v4):** the gap (~2.6 ms/frame) is a wait on `title+0x4e4ba00` that neither the submit thread nor the GPU
-  releases. Sample every title thread (enumerate the process's threads, keep those whose start address lies in the
-  title), report each one's split by the render thread's part, so the thread busy during the gap shows (likely the
-  update thread: then its places tell what the frame waits for).
+- **v4 (built, `ab87c74` on branch `sampler3`, not yet in `fork`; worktree `..\vodka-sampler3`, own `target\tracy`):**
+  the gap (~2.6 ms/frame) is a wait on `title+0x4e4ba00` that neither the submit thread nor the GPU releases.
+  `LARP_SAMPLE_RECORDERS=all` (`profile.ps1 -SampleAll`): every thread a title image starts registers in
+  `larp-hle` `title_start` (all start there, so start addresses cannot tell them apart); in the rounds with the render
+  thread between frames those threads and the idle recording threads are sampled too. Log lines every 10 s:
+  `gap between frames sampled ...: running in the gap's rounds: <thread> N%` (running = sample not in a host wait),
+  `... running in its last round before phase 62 (share of the gaps)` (the thread that ends the wait runs then), and
+  per busy thread `running in: <places>; waiting in: <places>`. Run:
+  `.\.local\profile.ps1 -Bin ..\vodka-sampler3\target\tracy -NoCardTimes -SampleAll`. Suspends many more threads
+  (possible audio crackle): shares only.
 
 ### K. Submit-step latency (GPU waits for the layer's submit step) — **high value, medium risk**
 
