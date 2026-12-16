@@ -56,8 +56,9 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS,
-    SYMOPT_UNDNAME, SymFromAddrW, SymInitializeW, SymLoadModuleExW, SymSetOptions, SymSetSearchPathW,
+    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, IMAGEHLP_LINEW64, ReadProcessMemory, SYMBOL_INFOW,
+    SYMOPT_DEFERRED_LOADS, SYMOPT_LOAD_LINES, SYMOPT_UNDNAME, SymFromAddrW, SymGetLineFromAddrW64, SymInitializeW,
+    SymLoadModuleExW, SymSetOptions, SymSetSearchPathW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -400,7 +401,7 @@ fn run() {
     let exe_path_z: Vec<u16> = exe_path.iter().copied().chain([0]).collect();
     // SAFETY: the symbol engine is used by this thread only; our strings.
     let loaded = unsafe {
-        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
         SymInitializeW(GetCurrentProcess(), exe_dir.as_ptr(), 1);
         SymSetSearchPathW(GetCurrentProcess(), exe_dir.as_ptr());
         SymLoadModuleExW(
@@ -428,6 +429,7 @@ fn run() {
     let mut modules: HashMap<usize, String> = HashMap::new();
     let mut names: HashMap<usize, (String, usize)> = HashMap::new();
     let mut labels: HashMap<usize, String> = HashMap::new();
+    let mut lines: HashMap<usize, String> = HashMap::new();
     let all = all();
     // `all`: every thread's CPU time by the render thread's part of the
     // frame, and the threads sampled in turn.
@@ -562,7 +564,7 @@ fn run() {
             report_parts("translator threads", &RENDER_PARTS, &translators, exe_range, title_range, &mut modules, &mut names);
             // The same samples as one part, with more places.
             let whole: Vec<Sample> = translators.iter().map(|s| Sample { part: 0, ..*s }).collect();
-            report_whole("translator threads", &whole, exe_range, title_range, &mut modules, &mut names);
+            report_whole("translator threads", &whole, exe_range, title_range, &mut modules, &mut names, &mut lines);
         }
         if all {
             cpu.report(title_range, &mut modules);
@@ -1107,9 +1109,11 @@ fn report_whole(
     title: (usize, usize),
     modules: &mut HashMap<usize, String>,
     names: &mut HashMap<usize, (String, usize)>,
+    lines: &mut HashMap<usize, String>,
 ) {
     let n = samples.len() as f64;
     let mut by_module: HashMap<String, u64> = HashMap::new();
+    let mut by_line: HashMap<String, u64> = HashMap::new();
     let mut ran: HashMap<String, u64> = HashMap::new();
     let mut waited: HashMap<String, u64> = HashMap::new();
     for s in samples {
@@ -1118,6 +1122,10 @@ fn report_whole(
         if waiting(s, exe, title, names) {
             *waited.entry(place).or_default() += 1;
         } else {
+            if (exe.0..exe.1).contains(&s.rip) {
+                let line = line_of(s.rip, lines);
+                *by_line.entry(format!("{place} @ {line}")).or_default() += 1;
+            }
             *ran.entry(place).or_default() += 1;
         }
     }
@@ -1135,6 +1143,33 @@ fn report_whole(
     );
     tracing::info!("{what} sampled as a whole, running in (% of all samples): {}", sorted(&ran, 30));
     tracing::info!("{what} sampled as a whole, waiting in (% of all samples): {}", sorted(&waited, 8));
+    tracing::info!("{what} sampled as a whole, vodka.exe by source line (% of all samples): {}", sorted(&by_line, 60));
+}
+
+/// The source line `rip` is on (`file:line`, the file's name only; inlined
+/// code gives the inlined function's line), from the build's PDB.
+fn line_of(rip: usize, lines: &mut HashMap<usize, String>) -> String {
+    lines
+        .entry(rip)
+        .or_insert_with(|| {
+            let mut line: IMAGEHLP_LINEW64 = unsafe { std::mem::zeroed() };
+            line.SizeOfStruct = size_of::<IMAGEHLP_LINEW64>() as u32;
+            let mut displacement = 0u32;
+            // SAFETY: the symbol engine is used by the sampler's thread only; our structure with its size set; the
+            // file name it returns points into the engine's memory and is copied at once.
+            unsafe {
+                if SymGetLineFromAddrW64(GetCurrentProcess(), rip as u64, &mut displacement, &mut line) == 0
+                    || line.FileName.is_null()
+                {
+                    return "?".into();
+                }
+                let len = (0..).take_while(|&k| *line.FileName.add(k) != 0).count();
+                let file = String::from_utf16_lossy(std::slice::from_raw_parts(line.FileName, len));
+                let short = file.rsplit(['\\', '/']).next().unwrap_or(&file).to_owned();
+                format!("{short}:{}", line.LineNumber)
+            }
+        })
+        .clone()
 }
 
 /// Whether a sample outside the title and vodka.exe sits in a wait of the
