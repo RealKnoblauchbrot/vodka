@@ -14143,8 +14143,12 @@ impl HostList {
     }
 
     fn record_close(&self) {
-        self.flush_pending_barriers();
+        {
+            let _zone = larp_tracy::zone!("list close: pending barriers");
+            self.flush_pending_barriers();
+        }
         if self.has_gpu_work() {
+            let _zone = larp_tracy::zone!("list close: card timestamps");
             crate::cardzones::close(self);
         } else {
             self.zones.reset();
@@ -14161,8 +14165,12 @@ impl HostList {
     }
 
     fn close_inline(&self) {
-        // SAFETY: this recording was never handed to the closer.
-        if let Err(e) = unsafe { self.list.Close() } {
+        let closed = {
+            let _zone = larp_tracy::zone!("list close: the driver's Close");
+            // SAFETY: this recording was never handed to the closer.
+            unsafe { self.list.Close() }
+        };
+        if let Err(e) = closed {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -14177,9 +14185,18 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
-        self.open();
+        {
+            let _zone = larp_tracy::zone!("list reset: the close held back");
+            self.finish_pending_close();
+        }
+        {
+            let _zone = larp_tracy::zone!("list reset: what the list kept goes");
+            self.clear();
+        }
+        {
+            let _zone = larp_tracy::zone!("list reset: opened on an allocator");
+            self.open();
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }

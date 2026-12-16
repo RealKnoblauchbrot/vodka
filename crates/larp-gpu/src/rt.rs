@@ -3491,7 +3491,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         answer_off(list, count, descs as u64);
         return;
     }
-    let Some(ready) = ready() else { return };
+    let Some(ready) = ({
+        let _zone = larp_tracy::zone!("ray tracing: build: ready");
+        ready()
+    }) else {
+        return;
+    };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -3503,9 +3508,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        let made = {
+            let _zone = larp_tracy::zone!("ray tracing: build: inputs read");
+            job(dest, d + 8)
+        };
+        if let Some(mut job) = made {
             job.posts = posts;
-            size_job(ready, &mut job);
+            {
+                let _zone = larp_tracy::zone!("ray tracing: build: sizes asked of the host");
+                size_job(ready, &mut job);
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -3515,6 +3527,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // refit to a full build. Place an oversized BLAS in a slab now,
             // while it is safe to consult the title's allocation table.
             let standing = if job.flags & PERFORM_UPDATE != 0 {
+                let _zone = larp_tracy::zone!("ray tracing: build: standing structure read");
                 let m = map_read();
                 m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
                     let flags = resolved_build_flags(
@@ -3531,8 +3544,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let scratch_need = job.scratch_size(standing.is_some());
-            let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
+            let scratch = {
+                let _zone = larp_tracy::zone!("ray tracing: build: scratch found");
+                title_scratch(scratches[i as usize], &ordered_scratches, scratch_need)
+            };
+            let Some(scratch) = scratch else { continue };
+            let placement = {
+                let _zone = larp_tracy::zone!("ray tracing: build: placed");
+                placed(dest, need, job.top, what)
+            };
+            let Some(placement) = placement else { continue };
             job.placement = placement;
             job.scratch = Some(scratch);
             jobs.push(job);
@@ -4986,9 +5007,14 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
+    // Its time less its children's: the wait for the title's list.
+    let recorded = larp_tracy::zone!("ray tracing: build: recorded into the title's list");
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        for (copy, at, len) in &copies {
-            copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+        {
+            let _zone = larp_tracy::zone!("ray tracing: build: scratch copies refreshed");
+            for (copy, at, len) in &copies {
+                copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+            }
         }
         let passes = record_jobs(ready, l, jobs, rehydrate);
         if passes {
@@ -4996,6 +5022,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
             state.host_compute_lost();
         }
     });
+    drop(recorded);
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
     }

@@ -1135,6 +1135,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
+        let _zone = larp_tracy::zone!("list reset: the recording's parts let go");
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
@@ -1151,7 +1152,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     with_state(this, |host, state| {
         host.reset();
-        crate::cardzones::own(host, crate::cardzones::START);
+        {
+            let _zone = larp_tracy::zone!("list reset: card timestamps owned");
+            crate::cardzones::own(host, crate::cardzones::START);
+        }
+        let _zone = larp_tracy::zone!("list reset: draw state cleared");
         state.reset(pipeline);
     });
     S_OK

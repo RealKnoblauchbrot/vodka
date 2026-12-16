@@ -5302,9 +5302,12 @@ impl State {
             heap_pass_heap,
             heap_use_notes,
         } = self;
+        let zone = larp_tracy::zone!("draw state: dynamic slots given back");
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        drop(zone);
+        let zone = larp_tracy::zone!("draw state: bindings and targets");
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -5348,11 +5351,17 @@ impl State {
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
         *raw_list = 0;
+        drop(zone);
+        let zone = larp_tracy::zone!("draw state: live ends");
         live.end();
+        drop(zone);
+        let zone = larp_tracy::zone!("draw state: seen, slots and tables");
         seen.clear();
         transient_tables.invalidate();
         root_uav_slots.reuse();
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        drop(zone);
+        let zone = larp_tracy::zone!("draw state: built tables recycled");
         for slot in persistent_fast.iter_mut() {
             if let Some(built) = slot.take() {
                 built_pool.recycle(built);
@@ -5365,6 +5374,8 @@ impl State {
         if let Some(built) = lent.as_mut() {
             built.reuse();
         }
+        drop(zone);
+        let _zone = larp_tracy::zone!("draw state: views and caches");
         *singles = SingleSlots::default();
         list_views.reuse();
         byte_views.reuse();

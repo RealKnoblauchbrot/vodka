@@ -182,9 +182,13 @@ fn free(pooled: Arc<Pooled>) {
         COUNTS[RETIRED].fetch_add(1, Relaxed);
         return;
     }
-    // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+    let reset = {
+        let _zone = larp_tracy::zone!("allocators: the driver's allocator Reset");
+        // SAFETY: every list recorded from it since its reset gave its lease
+        // back: none is recording, and none the card may still run.
+        unsafe { pooled.allocator.Reset() }
+    };
+    if let Err(e) = reset {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
@@ -284,6 +288,7 @@ fn open_with<T>(
         .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
             let mut taken = taken.borrow_mut();
             if taken.frame != frame {
+                let _zone = larp_tracy::zone!("allocators: the thread's last frame's let go");
                 taken.let_go();
                 taken.frame = frame;
             }
@@ -291,6 +296,7 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
+                    let _zone = larp_tracy::zone!("allocators: one more taken");
                     let p = take(kind, true)?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
@@ -355,9 +361,13 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
 /// thread's allocators: the lease it holds until its recording is done
 /// with. The list's earlier submission need not have finished.
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
-    // SAFETY: a closed list of ours, onto an allocator of its type no other
-    // list is recording on.
-    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, |allocator| {
+        let _zone = larp_tracy::zone!("list reset: the driver's Reset");
+        // SAFETY: a closed list of ours, onto an allocator of its type no
+        // other list is recording on.
+        unsafe { list.Reset(allocator, None) }
+    })
+    .map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
