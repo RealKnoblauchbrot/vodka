@@ -1,6 +1,6 @@
 # KNOBI fork: performance findings and open work
 
-State: 2026-12-16, branch `fork` at `ac5e097` (upstream v0.7.6 = `0f331e0` + our commits).
+State: 2026-12-16, branch `fork` at `5baedb5` (upstream v0.7.6 = `0f331e0` + our commits).
 Written so that several agents can work on separate leads at the same time. Each lead in
 [section 8](#8-open-leads-as-agent-tasks) is a self-contained task card.
 
@@ -46,6 +46,7 @@ on the user's PC (below). Today: ~51–55 fps in the dense city through the laun
 
 | Commit | What |
 |---|---|
+| `5baedb5` | Unused placeholder host lists go to the idle pool instead of being destroyed; counters for host list drops and global table waits (same block / other block / nested) |
 | `ac5e097` | Address tables `TARGETS_AT`/`ADDRESSED` Mutex→RwLock; `texevents::left` lookup only in diagnostics builds; Tracy zones around the global table lock |
 | `651c9b6` | Unkept host lists dropped on thread `larp-list-reaper`; shape hash once per view, 2 words/round, thread cache before global index |
 | `0bbc554`, `2a9c9da` | `LARP_SAMPLE_RECORDERS` sampler (v1, v2) |
@@ -190,6 +191,14 @@ not the sum. Phase names come from `crates/larp-game` (subrender tables).
 - DirectStorage: request/read/inflate up to ~17 ms/frame of its own threads while streaming.
 - Shader translation / pipeline blobs: only after new areas load; worst frames 1 s.
 
+### 4.4 Driving a car (`fix2.tracy`, 160–200 s, same area)
+
+36.7 fps, 1% low 11.9, recording time 77.8 ms/frame instead of 54.2 (+43%); GPU still ~76% busy, so CPU-bound.
+Growth is broad: phase 21 paraboloid shadows +2.9 ms, phase 78 +2.8, **phase 30 hud +2.6 (1.9 → 4.5 ms)**,
+64 end of draws +1.9, 69 batch lod +1.5, 11 water +1.3, 67 +1.3, 14 +1.2, 8 +1.0, 65 depth prepass +1.0.
+Other threads: DirectStorage inflate 4.1 → 10.9 ms/frame, BVH builds 3.3 → 6.4 per frame, host list drops
+on the reaper 13 → 27 ms/frame, submission `execute_late: join the line` 5.5 → 7.8 ms/frame.
+
 ---
 
 ## 5. Where the GPU time goes
@@ -246,7 +255,7 @@ Not present in the city. See lead E.
 | Card-zone timestamp pool (`5a0117f`) | removed profiler-only cost (list reset 189 → 38 µs); no effect on release |
 | Host lists dropped off-thread (`651c9b6`) | `DestroyAllocation2` on recording threads 4.8% → 0.2% |
 | Shape hash/lookup (`651c9b6`) | 3.5% → 1.2%; with the above: records-phase time 60.8 → 56.3 ms/frame, 47.0 → 49.1 fps; launcher ~50 → 51–55 |
-| Address tables RwLock, `left` diagnostics-only (`ac5e097`) | built, **not measured yet** (trace `fix2.tracy` pending) |
+| Address tables RwLock, `left` diagnostics-only (`ac5e097`) | no measurable change (city 49.1 → 49.5 fps, `fix2.tracy`) |
 | 5 recording threads (title async compute on) | GPU busy −10 pts, FPS 46.5 → 44.0, 1% low 26.8 → 29.2: no gain |
 | 8 recording threads | 46.5 fps, threads only 50–57% busy: no gain |
 | `LARP_JOIN_WAKE=1` (#79) | no FPS change; fewer >65 ms hitches (7 → 3), likely chance |
@@ -277,7 +286,8 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
 
 ### A. Host list churn: ~43 made and ~58 dropped per frame — **high value, low-medium risk**
 
-- **Facts:** `host list made` 42.6/frame (16 µs each, on whichever thread needs a list; thread not checked), `host list: dropped off the title's
+- **Status:** first fix in `5baedb5` (unused placeholders are pooled; log line `host lists let go so far: ...` counts the reasons). Measure with the next run; if `dropped as recorded and not run` stays high, find those lists.
+- **Facts (`fix2.tracy`):** ~63 made and ~63 dropped per frame in the city, 69 while driving (reaper 27 ms/frame). Earlier: `host list made` 42.6/frame (16 µs each, on whichever thread needs a list; thread not checked), `host list: dropped off the title's
   thread` 58.1/frame (165 µs each). The idle pool (`IDLE`, `IDLE_MOST = (1024 lists, 256 MiB)` in
   `crates/larp-gpu/src/list.rs`) should make both near zero. A list is dropped in `impl Drop for HostLease` when it did not run
   (`ran` false), when `IDLE_FULL` is set, or when `idle.1 + scratch_kept() > 256 MiB`. Each made list = 2 allocators + 2 lists,
@@ -295,7 +305,8 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
   The holder also takes write locks on every lane of each table it writes and waits for translating draws to leave.
 - **Why one lock:** rewrites take table locks lazily in any order, and a block's setter may bind another block
   (`GLOBAL_TABLE_INSIDE`). Two concurrent rewrites could deadlock.
-- **Do first:** read `fix2.tracy` (built with `ac5e097`): zones `global tables: another thread's rewrite waited for`,
+- **Measured (`fix2.tracy`):** waiting for another thread's rewrite 12.6×/frame, 627 µs mean = **7.9 ms/frame of thread time** (9.3 while driving); the rewrites themselves 40/frame × 81 µs = 3.3 ms/frame; waiting for translating draws ~0 (0.2 µs). So the holder's time is the title's rewrite (which includes our descriptor work), not our translators. `5baedb5` logs `global tables: ... (N for the same block, M for another block); K binds of an unwritten block inside a rewrite` every 2048 first binds: if M is large and K is 0, a lock per block is likely safe and worth it.
+- **Before that:** read `fix2.tracy` (built with `ac5e097`): zones `global tables: another thread's rewrite waited for`,
   `global tables: the title rewrites a block's table`, `global tables: a table's draws being translated leave`.
   If most of the hold time is the last zone, shorten that (e.g. fewer lanes, or not waiting for draws of other frame halves)
   instead of splitting the lock.
