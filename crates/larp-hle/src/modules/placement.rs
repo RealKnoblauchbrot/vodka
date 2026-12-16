@@ -676,6 +676,8 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
         let priority = unsafe { windows_sys::Win32::System::Threading::GetThreadPriority(current_thread()) };
         ensure_title_audio(priority, register_pro_audio);
     }
+    // `LARP_SAMPLE_RECORDERS=all`: sampled in the gap between frames.
+    larp_gpu::recsample::title_thread(start as usize);
     let result = start(parameter);
     if TITLE_ATTEMPTED.get() {
         drop(TITLE_AUDIO.take());

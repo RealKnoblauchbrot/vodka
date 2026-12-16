@@ -30,13 +30,22 @@
 //! or by the call of the layer's it was inside (submit thread:
 //! `ExecuteCommandLists`, the present, a frame event wait, none), so the
 //! stretches where the render thread works alone can be told apart.
+//!
+//! With `LARP_SAMPLE_RECORDERS=all` (v4) every thread a title image starts
+//! gets a slot too ([`title_thread`]), and in the rounds in which the render
+//! thread is between frames (after phase 64, before the next phase 62)
+//! those threads and the recording threads outside a task are sampled as
+//! well. The report names, per thread, how often it ran (a sample not in a
+//! wait) in those rounds, how often in the last such round before phase 62
+//! (the thread that ends the render thread's wait runs then), and where:
+//! the render thread spends that stretch waiting on another title thread.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS,
     SYMOPT_UNDNAME, SymFromAddrW, SymInitializeW, SymLoadModuleExW, SymSetOptions, SymSetSearchPathW,
@@ -46,12 +55,12 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GetModuleHandleW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
-    THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread, SuspendThread,
+    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-/// Threads sampled at most.
-const MOST: usize = 24;
+/// Threads sampled at most (with `all`, every title thread takes one).
+const MOST: usize = 192;
 /// Time between two rounds over the threads.
 const PERIOD: Duration = Duration::from_millis(1);
 /// Time between two reports.
@@ -71,6 +80,8 @@ struct Slot {
     /// The part of the frame (render thread, `RENDER_PARTS`) or the call
     /// (submit thread, `SUBMIT_PARTS`) the thread is in.
     part: AtomicU8,
+    /// The title's start routine of a thread registered by [`title_thread`].
+    start: AtomicUsize,
 }
 
 /// A recording thread: sampled only while it runs a phase task.
@@ -79,6 +90,12 @@ const WORKER: u8 = 0;
 const RENDER: u8 = 1;
 /// The title's submit thread: sampled always, by the call it is inside.
 const SUBMIT: u8 = 2;
+/// Another title thread (`all`): sampled while the render thread is
+/// between frames.
+const OTHER: u8 = 3;
+/// Not stored: a sample of a recording thread outside a task, taken while
+/// the render thread is between frames (`all`).
+const GAP_WORKER: u8 = 4;
 
 /// The render thread's parts of a frame, by `Slot::part`.
 const BETWEEN_FRAMES: u8 = 0;
@@ -103,8 +120,16 @@ const SUBMIT_PARTS: [&str; 4] =
     ["outside the layer's calls", "inside ExecuteCommandLists", "inside the present", "inside a frame event wait"];
 
 static SLOTS: [Slot; MOST] = [const {
-    Slot { tid: AtomicUsize::new(0), busy: AtomicBool::new(false), role: AtomicU8::new(WORKER), part: AtomicU8::new(0) }
+    Slot {
+        tid: AtomicUsize::new(0),
+        busy: AtomicBool::new(false),
+        role: AtomicU8::new(WORKER),
+        part: AtomicU8::new(0),
+        start: AtomicUsize::new(0),
+    }
 }; MOST];
+/// Title threads that found no free slot (`all`).
+static FULL: AtomicUsize = AtomicUsize::new(0);
 static TITLE: OnceLock<(usize, usize)> = OnceLock::new();
 static STARTED: std::sync::Once = std::sync::Once::new();
 
@@ -119,8 +144,30 @@ pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_SAMPLE_RECORDERS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "all"))
     })
+}
+
+/// Whether `LARP_SAMPLE_RECORDERS=all` asks for the other title threads
+/// too (v4).
+pub fn all() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("LARP_SAMPLE_RECORDERS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all")))
+}
+
+/// A title image's thread starts, at its routine `start` (`all`): it gets a
+/// slot as [`OTHER`] until it shows itself as a recording thread, the
+/// render thread or the submit thread.
+pub fn title_thread(start: usize) {
+    if !all() || mine().is_some() {
+        return;
+    }
+    match claim(OTHER) {
+        Some(i) => SLOTS[i].start.store(start, Relaxed),
+        None => {
+            FULL.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// The size of the image at `base` from its PE headers (0 if they are not
@@ -148,10 +195,7 @@ pub fn busy(title_base: usize, running: bool) {
     if !on() {
         return;
     }
-    let Some(i) = mine().or_else(|| claim(WORKER)) else { return };
-    if SLOTS[i].role.load(Relaxed) != WORKER {
-        return;
-    }
+    let Some(i) = as_role(WORKER, true) else { return };
     SLOTS[i].busy.store(running, Relaxed);
     STARTED.call_once(|| {
         let size = image_size(title_base);
@@ -163,6 +207,23 @@ pub fn busy(title_base: usize, running: bool) {
 /// The calling thread's slot, if it has one.
 fn mine() -> Option<usize> {
     MINE.with(|m| m.get())
+}
+
+/// The calling thread's slot as `role`: a slot of a title thread not yet
+/// told apart ([`OTHER`]) takes `role`; with `may_claim` a thread without a
+/// slot gets one. `None` if the thread has another role.
+fn as_role(role: u8, may_claim: bool) -> Option<usize> {
+    let i = match mine() {
+        Some(i) => i,
+        None if may_claim => return claim(role),
+        None => return None,
+    };
+    let slot = &SLOTS[i];
+    if slot.role.load(Relaxed) == OTHER {
+        slot.part.store(if role == SUBMIT { OUTSIDE } else { BETWEEN_FRAMES }, Relaxed);
+        slot.role.store(role, Relaxed);
+    }
+    (slot.role.load(Relaxed) == role).then_some(i)
 }
 
 /// A free slot for the calling thread, as `role`.
@@ -195,18 +256,18 @@ pub fn render_phase(serial: Serial, entering: bool) {
     if !on() {
         return;
     }
-    let i = match mine() {
-        Some(i) => i,
-        None if serial != Serial::Other => match claim(RENDER) {
+    let i = if serial == Serial::Other {
+        match mine() {
+            Some(i) if SLOTS[i].role.load(Relaxed) == RENDER => i,
+            _ => return,
+        }
+    } else {
+        match as_role(RENDER, true) {
             Some(i) => i,
             None => return,
-        },
-        None => return,
+        }
     };
     let slot = &SLOTS[i];
-    if slot.role.load(Relaxed) != RENDER {
-        return;
-    }
     let part = match (serial, entering) {
         (Serial::Begin, true) => IN_62,
         (Serial::Begin, false) => AFTER_62,
@@ -248,17 +309,12 @@ pub fn submit_call(what: SubmitCall) -> InCall {
     if !on() {
         return InCall(None);
     }
-    let i = match mine() {
-        Some(i) => i,
-        None if what == SubmitCall::Present => match claim(SUBMIT) {
-            Some(i) => i,
-            None => return InCall(None),
-        },
-        None => return InCall(None),
+    let i = if what == SubmitCall::Present {
+        as_role(SUBMIT, true)
+    } else {
+        mine().filter(|&i| SLOTS[i].role.load(Relaxed) == SUBMIT)
     };
-    if SLOTS[i].role.load(Relaxed) != SUBMIT {
-        return InCall(None);
-    }
+    let Some(i) = i else { return InCall(None) };
     InCall(Some((i, SLOTS[i].part.swap(what as u8, Relaxed))))
 }
 
@@ -306,17 +362,36 @@ fn run() {
     let mut last = Instant::now();
     let mut modules: HashMap<usize, String> = HashMap::new();
     let mut names: HashMap<usize, (String, usize)> = HashMap::new();
+    let mut labels: HashMap<usize, String> = HashMap::new();
+    let all = all();
+    // Rounds, and (`all`) those in which the render thread was between
+    // frames, and the last of each such stretch.
+    let (mut round, mut gap_rounds, mut was_gap) = (0u32, 0u64, false);
+    let mut ends: Vec<u32> = Vec::new();
     loop {
         std::thread::sleep(PERIOD);
+        round = round.wrapping_add(1);
         let tasks_running = SLOTS
             .iter()
             .any(|s| s.tid.load(Relaxed) != 0 && s.role.load(Relaxed) == WORKER && s.busy.load(Relaxed));
+        let gap = all
+            && SLOTS.iter().any(|s| {
+                s.tid.load(Relaxed) != 0 && s.role.load(Relaxed) == RENDER && s.part.load(Relaxed) == BETWEEN_FRAMES
+            });
+        if was_gap && !gap {
+            ends.push(round.wrapping_sub(1));
+        }
+        was_gap = gap;
+        gap_rounds += u64::from(gap);
         for (i, slot) in SLOTS.iter().enumerate() {
             let tid = slot.tid.load(Relaxed);
             if tid == 0 {
                 continue;
             }
             let role = slot.role.load(Relaxed);
+            if role == OTHER && !gap {
+                continue;
+            }
             if handles[i].is_null() {
                 // SAFETY: plain open of a live thread of this process.
                 handles[i] = unsafe {
@@ -326,9 +401,13 @@ fn run() {
                     continue;
                 }
             }
+            let mut kind = role;
             if role == WORKER && !slot.busy.load(Relaxed) {
                 idle += 1;
-                continue;
+                if !gap {
+                    continue;
+                }
+                kind = GAP_WORKER;
             }
             let part = match slot.part.load(Relaxed) {
                 AFTER_62 if role == RENDER && !tasks_running => AFTER_62_NO_TASK,
@@ -362,7 +441,7 @@ fn run() {
             match rip {
                 Some(rip) => {
                     let callers = callers(&stack[..copied / 8], (exe, exe_end), (title, title + title_size));
-                    samples.push(Sample { rip, callers, role, part });
+                    samples.push(Sample { rip, callers, role: kind, part, slot: i as u8, round, gap });
                 }
                 None => missed += 1,
             }
@@ -376,6 +455,12 @@ fn run() {
         report(&of(WORKER), idle, missed, exe_range, title_range, &mut modules, &mut names);
         report_parts("render thread", &RENDER_PARTS, &of(RENDER), exe_range, title_range, &mut modules, &mut names);
         report_parts("submit thread", &SUBMIT_PARTS, &of(SUBMIT), exe_range, title_range, &mut modules, &mut names);
+        if all {
+            let gap = Gap { samples: &samples, rounds: gap_rounds, ends: &ends, handles: &handles };
+            report_gap(&gap, exe_range, title_range, &mut labels, &mut modules, &mut names);
+        }
+        gap_rounds = 0;
+        ends.clear();
         samples.clear();
         idle = 0;
         missed = 0;
@@ -390,9 +475,15 @@ fn run() {
 struct Sample {
     rip: usize,
     callers: [usize; OURS + 1],
-    /// The thread's role and part (`Slot`).
+    /// The thread's role ([`GAP_WORKER`] for a recording thread outside a
+    /// task) and part (`Slot`).
     role: u8,
     part: u8,
+    /// The thread's slot, the round, and whether the render thread was
+    /// between frames in it (`all`).
+    slot: u8,
+    round: u32,
+    gap: bool,
 }
 
 /// Whether the bytes before `at` end in a call instruction: `call rel32`,
@@ -641,6 +732,143 @@ fn report_parts(
             100.0 * m / n,
             sorted(&by_module, 6),
             sorted(&by_place, 16)
+        );
+    }
+}
+
+/// Whether a sample outside the title and vodka.exe sits in a wait of the
+/// host's (by the function's name: waits, sleeps, completion ports).
+fn waiting(sample: &Sample, exe: (usize, usize), title: (usize, usize), names: &mut HashMap<usize, (String, usize)>) -> bool {
+    let rip = sample.rip;
+    if (title.0..title.1).contains(&rip) || (exe.0..exe.1).contains(&rip) {
+        return false;
+    }
+    let function = function_of(rip, names).0;
+    function.contains("Wait") || function.contains("Delay") || function.contains("RemoveIoCompletion")
+}
+
+/// A thread's name in the reports: its role, id, description (if the
+/// title gave one) and start routine.
+fn label_of(i: usize, handle: HANDLE, title: (usize, usize)) -> String {
+    let slot = &SLOTS[i];
+    let role = match slot.role.load(Relaxed) {
+        WORKER => "recording thread",
+        RENDER => "render thread",
+        SUBMIT => "submit thread",
+        _ => "title thread",
+    };
+    let mut name = String::new();
+    if !handle.is_null() {
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: our handle; the description is a NUL-ended string the
+        // call allocates with LocalAlloc, freed here.
+        unsafe {
+            if GetThreadDescription(handle, &mut text) >= 0 && !text.is_null() {
+                let len = (0..).take_while(|&k| *text.add(k) != 0).count();
+                name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                LocalFree(text.cast());
+            }
+        }
+    }
+    let start = slot.start.load(Relaxed);
+    let at = if (title.0..title.1).contains(&start) {
+        format!("title+{:#x}", start - title.0)
+    } else {
+        format!("{start:#x}")
+    };
+    let tid = slot.tid.load(Relaxed);
+    if name.is_empty() { format!("{role} {tid} ({at})") } else { format!("{role} {tid} \"{name}\" ({at})") }
+}
+
+/// The samples of one report and its rounds with the render thread
+/// between frames (`all`).
+struct Gap<'a> {
+    samples: &'a [Sample],
+    /// Rounds with the render thread between frames.
+    rounds: u64,
+    /// The last round of each such stretch (the render thread went on).
+    ends: &'a [u32],
+    handles: &'a [HANDLE; MOST],
+}
+
+/// Per thread sampled in the gap between frames (`all`): the share of the
+/// gap's rounds in which it ran (not in a wait), the share of gaps in whose
+/// last round it ran, and where it ran and waited.
+fn report_gap(
+    gap: &Gap<'_>,
+    exe: (usize, usize),
+    title: (usize, usize),
+    labels: &mut HashMap<usize, String>,
+    modules: &mut HashMap<usize, String>,
+    names: &mut HashMap<usize, (String, usize)>,
+) {
+    #[derive(Default)]
+    struct Of {
+        running: u64,
+        at_end: u64,
+        ran: HashMap<String, u64>,
+        waited: HashMap<String, u64>,
+    }
+    if gap.rounds == 0 {
+        return;
+    }
+    let ends: std::collections::HashSet<u32> = gap.ends.iter().copied().collect();
+    let mut per: HashMap<usize, Of> = HashMap::new();
+    for s in gap.samples.iter().filter(|s| s.gap && s.role != RENDER) {
+        let of = per.entry(usize::from(s.slot)).or_default();
+        let (_, place) = place_of(s, exe, title, modules, names);
+        if waiting(s, exe, title, names) {
+            *of.waited.entry(place).or_default() += 1;
+        } else {
+            of.running += 1;
+            of.at_end += u64::from(ends.contains(&s.round));
+            *of.ran.entry(place).or_default() += 1;
+        }
+    }
+    let mut label = |i: usize| {
+        labels.entry(i).or_insert_with(|| label_of(i, gap.handles[i], title)).clone()
+    };
+    let rounds = gap.rounds as f64;
+    let frames = gap.ends.len().max(1) as f64;
+    let mut order: Vec<(usize, &Of)> = per.iter().map(|(&i, of)| (i, of)).collect();
+    order.sort_by(|a, b| b.1.running.cmp(&a.1.running));
+    let running = order
+        .iter()
+        .take(12)
+        .map(|(i, of)| format!("{} {:.0}%", label(*i), 100.0 * of.running as f64 / rounds))
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!(
+        "gap between frames sampled (LARP_SAMPLE_RECORDERS=all): {} rounds, {} gaps, {} threads ({} title threads without a slot); \
+         running in the gap's rounds: {running}",
+        gap.rounds,
+        gap.ends.len(),
+        per.len(),
+        FULL.load(Relaxed)
+    );
+    let mut by_end = order.clone();
+    by_end.sort_by(|a, b| b.1.at_end.cmp(&a.1.at_end));
+    let last = by_end
+        .iter()
+        .take(8)
+        .filter(|(_, of)| of.at_end > 0)
+        .map(|(i, of)| format!("{} {:.0}%", label(*i), 100.0 * of.at_end as f64 / frames))
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!("gap between frames: running in its last round before phase 62 (share of the gaps): {last}");
+    let top = |map: &HashMap<String, u64>, k: usize| {
+        let total = map.values().sum::<u64>().max(1) as f64;
+        let mut v: Vec<_> = map.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        v.into_iter().take(k).map(|(name, c)| format!("{name} {:.1}%", 100.0 * *c as f64 / total)).collect::<Vec<_>>().join("; ")
+    };
+    for (i, of) in order.iter().take(6).filter(|(_, of)| of.running as f64 >= 0.05 * rounds) {
+        tracing::info!(
+            "gap between frames, {}: running {:.0}% of the rounds; running in: {}; waiting in: {}",
+            label(*i),
+            100.0 * of.running as f64 / rounds,
+            top(&of.ran, 12),
+            top(&of.waited, 4)
         );
     }
 }
