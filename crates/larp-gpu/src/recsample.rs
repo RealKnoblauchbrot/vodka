@@ -31,33 +31,44 @@
 //! `ExecuteCommandLists`, the present, a frame event wait, none), so the
 //! stretches where the render thread works alone can be told apart.
 //!
-//! With `LARP_SAMPLE_RECORDERS=all` (v4) every thread a title image starts
-//! gets a slot too ([`title_thread`]), and in the rounds in which the render
-//! thread is between frames (after phase 64, before the next phase 62)
-//! those threads and the recording threads outside a task are sampled as
-//! well. The report names, per thread, how often it ran (a sample not in a
-//! wait) in those rounds, how often in the last such round before phase 62
-//! (the thread that ends the render thread's wait runs then), and where:
-//! the render thread spends that stretch waiting on another title thread.
+//! With `LARP_SAMPLE_RECORDERS=all` (v4) the report covers the whole
+//! process. Every round the cycle counter of every thread of the process
+//! is read (`QueryThreadCycleTime`, no stop needed; the list of threads is
+//! renewed every second) and its growth is booked to the part of the frame
+//! the render thread is in, so each thread's CPU time per frame shows, by
+//! part. And every thread a title image starts gets a slot
+//! ([`title_thread`]): a few of those, and of the recording threads outside
+//! a task, are sampled in turn each round (a stop takes long when every
+//! core is busy, so not all at once) for where they run and wait.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS,
     SYMOPT_UNDNAME, SymFromAddrW, SymInitializeW, SymLoadModuleExW, SymSetOptions, SymSetSearchPathW,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
-    GetModuleHandleExW, GetModuleHandleW,
+    GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread, SuspendThread,
-    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
+
+// In windows-sys' WindowsProgramming module, which this crate does not
+// enable (a feature more rebuilds every user of windows-sys).
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+}
 
 /// Threads sampled at most (with `all`, every title thread takes one).
 const MOST: usize = 192;
@@ -90,12 +101,22 @@ const WORKER: u8 = 0;
 const RENDER: u8 = 1;
 /// The title's submit thread: sampled always, by the call it is inside.
 const SUBMIT: u8 = 2;
-/// Another title thread (`all`): sampled while the render thread is
-/// between frames.
+/// Another title thread (`all`): sampled in turn ([`TURNS`] a round).
 const OTHER: u8 = 3;
-/// Not stored: a sample of a recording thread outside a task, taken while
-/// the render thread is between frames (`all`).
-const GAP_WORKER: u8 = 4;
+/// Not stored: a sample of a recording thread outside a task, taken in
+/// turn with the other title threads (`all`).
+const OUT_OF_TASK: u8 = 4;
+/// Threads outside the render, submit and task-running ones sampled a
+/// round (`all`). A stop of a waiting thread can take a millisecond when
+/// every core is busy (the thread must run to stop): after one, the turns
+/// pause twice as long, so the rounds, and the cycle booking by part, stay
+/// near [`PERIOD`].
+const TURNS: usize = 1;
+/// Time between two renewals of the list of the process's threads (`all`).
+const LOOK: Duration = Duration::from_secs(1);
+/// [`RENDER_PARTS`] and one more: no render thread known yet.
+const NO_RENDER: usize = 6;
+const COUNTED_PARTS: usize = 7;
 
 /// The render thread's parts of a frame, by `Slot::part`.
 const BETWEEN_FRAMES: u8 = 0;
@@ -130,6 +151,8 @@ static SLOTS: [Slot; MOST] = [const {
 }; MOST];
 /// Title threads that found no free slot (`all`).
 static FULL: AtomicUsize = AtomicUsize::new(0);
+/// Frames begun: the render thread's entries into phase 62.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
 static TITLE: OnceLock<(usize, usize)> = OnceLock::new();
 static STARTED: std::sync::Once = std::sync::Once::new();
 
@@ -269,7 +292,10 @@ pub fn render_phase(serial: Serial, entering: bool) {
     };
     let slot = &SLOTS[i];
     let part = match (serial, entering) {
-        (Serial::Begin, true) => IN_62,
+        (Serial::Begin, true) => {
+            FRAMES.fetch_add(1, Relaxed);
+            IN_62
+        }
         (Serial::Begin, false) => AFTER_62,
         (Serial::End, true) => IN_64,
         (Serial::End, false) => BETWEEN_FRAMES,
@@ -364,32 +390,48 @@ fn run() {
     let mut names: HashMap<usize, (String, usize)> = HashMap::new();
     let mut labels: HashMap<usize, String> = HashMap::new();
     let all = all();
-    // Rounds, and (`all`) those in which the render thread was between
-    // frames, and the last of each such stretch.
-    let (mut round, mut gap_rounds, mut was_gap) = (0u32, 0u64, false);
-    let mut ends: Vec<u32> = Vec::new();
+    // `all`: every thread's CPU time by the render thread's part of the
+    // frame, and the threads sampled in turn.
+    let mut cpu = Cpu::new();
+    let (mut turn, mut turns_after) = (0usize, Instant::now());
     loop {
         std::thread::sleep(PERIOD);
-        round = round.wrapping_add(1);
         let tasks_running = SLOTS
             .iter()
             .any(|s| s.tid.load(Relaxed) != 0 && s.role.load(Relaxed) == WORKER && s.busy.load(Relaxed));
-        let gap = all
-            && SLOTS.iter().any(|s| {
-                s.tid.load(Relaxed) != 0 && s.role.load(Relaxed) == RENDER && s.part.load(Relaxed) == BETWEEN_FRAMES
-            });
-        if was_gap && !gap {
-            ends.push(round.wrapping_sub(1));
+        let mut picked = [usize::MAX; TURNS];
+        if all {
+            cpu.round(render_part(tasks_running));
         }
-        was_gap = gap;
-        gap_rounds += u64::from(gap);
+        if all && Instant::now() >= turns_after {
+            let mut n = 0;
+            for k in 0..MOST {
+                let i = (turn + k) % MOST;
+                let s = &SLOTS[i];
+                if s.tid.load(Relaxed) == 0 {
+                    continue;
+                }
+                let role = s.role.load(Relaxed);
+                if role == OTHER || (role == WORKER && !s.busy.load(Relaxed)) {
+                    picked[n] = i;
+                    n += 1;
+                    if n == TURNS {
+                        break;
+                    }
+                }
+            }
+            if n > 0 {
+                turn = (picked[n - 1] + 1) % MOST;
+            }
+        }
         for (i, slot) in SLOTS.iter().enumerate() {
             let tid = slot.tid.load(Relaxed);
             if tid == 0 {
                 continue;
             }
             let role = slot.role.load(Relaxed);
-            if role == OTHER && !gap {
+            let in_turn = picked.contains(&i);
+            if role == OTHER && !in_turn {
                 continue;
             }
             if handles[i].is_null() {
@@ -404,15 +446,16 @@ fn run() {
             let mut kind = role;
             if role == WORKER && !slot.busy.load(Relaxed) {
                 idle += 1;
-                if !gap {
+                if !in_turn {
                     continue;
                 }
-                kind = GAP_WORKER;
+                kind = OUT_OF_TASK;
             }
             let part = match slot.part.load(Relaxed) {
                 AFTER_62 if role == RENDER && !tasks_running => AFTER_62_NO_TASK,
                 part => part,
             };
+            let stop_began = in_turn.then(Instant::now);
             let mut context: CONTEXT = unsafe { std::mem::zeroed() };
             context.ContextFlags = CONTEXT_CONTROL_AMD64;
             let mut copied = 0usize;
@@ -438,12 +481,20 @@ fn run() {
                     got.then_some(rip)
                 }
             };
+            if let Some(began) = stop_began {
+                let took = began.elapsed();
+                turns_after = Instant::now() + took * 2;
+            }
             match rip {
                 Some(rip) => {
                     let callers = callers(&stack[..copied / 8], (exe, exe_end), (title, title + title_size));
-                    samples.push(Sample { rip, callers, role: kind, part, slot: i as u8, round, gap });
+                    // A thread sampled in turn: the render thread's part
+                    // once the stop is over (a stop can take long).
+                    let part = if in_turn { render_part(tasks_running) as u8 } else { part };
+                    samples.push(Sample { rip, callers, role: kind, part, slot: i as u8 });
                 }
-                None => missed += 1,
+                None if kind == WORKER => missed += 1,
+                None => {}
             }
         }
         if last.elapsed() < REPORT {
@@ -456,11 +507,9 @@ fn run() {
         report_parts("render thread", &RENDER_PARTS, &of(RENDER), exe_range, title_range, &mut modules, &mut names);
         report_parts("submit thread", &SUBMIT_PARTS, &of(SUBMIT), exe_range, title_range, &mut modules, &mut names);
         if all {
-            let gap = Gap { samples: &samples, rounds: gap_rounds, ends: &ends, handles: &handles };
-            report_gap(&gap, exe_range, title_range, &mut labels, &mut modules, &mut names);
+            cpu.report(title_range, &mut modules);
+            report_turns(&samples, &handles, exe_range, title_range, &mut labels, &mut modules, &mut names);
         }
-        gap_rounds = 0;
-        ends.clear();
         samples.clear();
         idle = 0;
         missed = 0;
@@ -475,15 +524,252 @@ fn run() {
 struct Sample {
     rip: usize,
     callers: [usize; OURS + 1],
-    /// The thread's role ([`GAP_WORKER`] for a recording thread outside a
-    /// task) and part (`Slot`).
+    /// The thread's role ([`OUT_OF_TASK`] for a recording thread outside a
+    /// task) and part (`Slot`; for a thread sampled in turn, the render
+    /// thread's part).
     role: u8,
     part: u8,
-    /// The thread's slot, the round, and whether the render thread was
-    /// between frames in it (`all`).
+    /// The thread's slot.
     slot: u8,
-    round: u32,
-    gap: bool,
+}
+
+/// The render thread's part of the frame now ([`RENDER_PARTS`]), or
+/// [`NO_RENDER`] before it is known.
+fn render_part(tasks_running: bool) -> usize {
+    SLOTS
+        .iter()
+        .find(|s| s.tid.load(Relaxed) != 0 && s.role.load(Relaxed) == RENDER)
+        .map_or(NO_RENDER, |s| match s.part.load(Relaxed) {
+            AFTER_62 if !tasks_running => usize::from(AFTER_62_NO_TASK),
+            part => usize::from(part),
+        })
+}
+
+/// The time stamp counter, which the threads' cycle counters count in.
+fn tsc() -> u64 {
+    #[allow(unused_unsafe)]
+    // SAFETY: reads the time stamp counter.
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    now
+}
+
+/// `NtQueryInformationThread`, for a thread's start address.
+type QueryInformation = unsafe extern "system" fn(HANDLE, i32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+/// `ThreadQuerySetWin32StartAddress`.
+const START_ADDRESS: i32 = 9;
+
+/// One thread of the process whose cycles are counted (`all`).
+struct Counted {
+    handle: HANDLE,
+    cycles: u64,
+    /// Cycles by the render thread's part of the frame.
+    by_part: [u64; COUNTED_PARTS],
+    /// Its name in the report and its group's.
+    label: Option<(String, String)>,
+}
+
+/// The CPU time of every thread of the process (`all`), by the render
+/// thread's part of the frame, from the threads' cycle counters, and the
+/// wall time of each part.
+struct Cpu {
+    threads: HashMap<u32, Counted>,
+    /// Wall time by part, seconds.
+    wall: [f64; COUNTED_PARTS],
+    last_round: Instant,
+    last_look: Option<Instant>,
+    /// Time stamp counter, clock and frames at the report's start.
+    since: (u64, Instant, u64),
+    query: Option<QueryInformation>,
+}
+
+impl Cpu {
+    fn new() -> Self {
+        let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: ntdll is loaded in every process; the export has the
+        // signature of `QueryInformation`.
+        let query = unsafe {
+            let module = GetModuleHandleW(ntdll.as_ptr());
+            GetProcAddress(module, c"NtQueryInformationThread".as_ptr().cast())
+                .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryInformation>(f))
+        };
+        Self {
+            threads: HashMap::new(),
+            wall: [0.0; COUNTED_PARTS],
+            last_round: Instant::now(),
+            last_look: None,
+            since: (tsc(), Instant::now(), FRAMES.load(Relaxed)),
+            query,
+        }
+    }
+
+    /// One round: the time since the last booked to `part`, and each
+    /// thread's cycles since.
+    fn round(&mut self, part: usize) {
+        let now = Instant::now();
+        self.wall[part] += now.duration_since(self.last_round).as_secs_f64();
+        self.last_round = now;
+        if self.last_look.is_none_or(|t| now.duration_since(t) >= LOOK) {
+            self.look();
+            self.last_look = Some(now);
+        }
+        for c in self.threads.values_mut() {
+            let mut cycles = 0u64;
+            // SAFETY: our handle and value.
+            if unsafe { QueryThreadCycleTime(c.handle, &mut cycles) } != 0 {
+                c.by_part[part] += cycles.saturating_sub(c.cycles);
+                c.cycles = cycles;
+            }
+        }
+    }
+
+    /// Adds the process's threads not counted yet.
+    fn look(&mut self) {
+        // SAFETY: plain queries; our structure with its size set; the
+        // snapshot closed here.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let pid = GetCurrentProcessId();
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                let tid = entry.th32ThreadID;
+                if entry.th32OwnerProcessID == pid && !self.threads.contains_key(&tid) {
+                    let handle = OpenThread(THREAD_QUERY_INFORMATION, 0, tid);
+                    if !handle.is_null() {
+                        let mut cycles = 0u64;
+                        QueryThreadCycleTime(handle, &mut cycles);
+                        self.threads.insert(tid, Counted { handle, cycles, by_part: [0; COUNTED_PARTS], label: None });
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+    }
+
+    /// The report's lines: the parts' wall time and the busy hardware
+    /// threads in each, then CPU ms per frame by group and by thread.
+    fn report(&mut self, title: (usize, usize), modules: &mut HashMap<usize, String>) {
+        let now = (tsc(), Instant::now(), FRAMES.load(Relaxed));
+        let seconds = now.1.duration_since(self.since.1).as_secs_f64().max(1e-3);
+        let frames = now.2.saturating_sub(self.since.2).max(1) as f64;
+        let hz = now.0.saturating_sub(self.since.0) as f64 / seconds;
+        self.since = now;
+        let wall = std::mem::replace(&mut self.wall, [0.0; COUNTED_PARTS]);
+        let ms = |cycles: u64| 1000.0 * cycles as f64 / hz / frames;
+        let query = self.query;
+        // (label, group, ms per frame by part)
+        let mut rows: Vec<(String, String, [f64; COUNTED_PARTS])> = Vec::new();
+        for (&tid, c) in &mut self.threads {
+            let by = std::mem::replace(&mut c.by_part, [0; COUNTED_PARTS]);
+            if by.iter().all(|&v| v == 0) {
+                continue;
+            }
+            let (label, group) = c.label.get_or_insert_with(|| thread_label(tid, c.handle, title, query, modules)).clone();
+            rows.push((label, group, std::array::from_fn(|k| ms(by[k]))));
+        }
+        // Shown: between frames, phase 62, workers in tasks, no task, phase 64.
+        const SHOWN: [usize; 5] = [BETWEEN_FRAMES as usize, IN_62 as usize, AFTER_62 as usize, AFTER_62_NO_TASK as usize, IN_64 as usize];
+        let split = |v: &[f64; COUNTED_PARTS]| SHOWN.iter().map(|&k| format!("{:.2}", v[k])).collect::<Vec<_>>().join("/");
+        let total = |v: &[f64; COUNTED_PARTS]| v.iter().sum::<f64>();
+        let wall_ms: [f64; COUNTED_PARTS] = std::array::from_fn(|k| 1000.0 * wall[k] / frames);
+        let mut cpu = [0.0f64; COUNTED_PARTS];
+        for (_, _, v) in &rows {
+            for k in 0..COUNTED_PARTS {
+                cpu[k] += v[k];
+            }
+        }
+        let busy = SHOWN.iter().map(|&k| format!("{:.1}", cpu[k] / wall_ms[k].max(1e-6))).collect::<Vec<_>>().join("/");
+        tracing::info!(
+            "CPU by thread (LARP_SAMPLE_RECORDERS=all): {frames:.0} frames in {seconds:.1} s, {:.2} ms a frame; wall ms per frame \
+             by the render thread's part (between frames/phase 62/workers in tasks/no task/phase 64): {}; all threads {:.1} ms \
+             CPU per frame = {:.1} hardware threads busy, by part: {busy}",
+            1000.0 * seconds / frames,
+            split(&wall_ms),
+            total(&cpu),
+            total(&cpu) / (1000.0 * seconds / frames)
+        );
+        let mut groups: HashMap<String, (usize, [f64; COUNTED_PARTS])> = HashMap::new();
+        for (_, group, v) in &rows {
+            let g = groups.entry(group.clone()).or_insert((0, [0.0; COUNTED_PARTS]));
+            g.0 += 1;
+            for k in 0..COUNTED_PARTS {
+                g.1[k] += v[k];
+            }
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|a, b| total(&b.1.1).total_cmp(&total(&a.1.1)));
+        let line = groups
+            .iter()
+            .take(16)
+            .map(|(g, (n, v))| format!("{g} x{n} {:.2} ({})", total(v), split(v)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tracing::info!("CPU by thread group, ms per frame (between frames/phase 62/workers in tasks/no task/phase 64): {line}");
+        rows.sort_by(|a, b| total(&b.2).total_cmp(&total(&a.2)));
+        let line = rows
+            .iter()
+            .take(32)
+            .map(|(label, _, v)| format!("{label} {:.2} ({})", total(v), split(v)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tracing::info!("CPU by thread, ms per frame (between frames/phase 62/workers in tasks/no task/phase 64): {line}");
+    }
+}
+
+/// A thread's description, if it has one.
+fn description(handle: HANDLE) -> String {
+    let mut name = String::new();
+    if handle.is_null() {
+        return name;
+    }
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: our handle; the description is a NUL-ended string the call
+    // allocates with LocalAlloc, freed here.
+    unsafe {
+        if GetThreadDescription(handle, &mut text) >= 0 && !text.is_null() {
+            let len = (0..).take_while(|&k| *text.add(k) != 0).count();
+            name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+        }
+    }
+    name
+}
+
+/// A counted thread's name and group: a slot's by its role, another by its
+/// description or else by the module it started in.
+fn thread_label(
+    tid: u32,
+    handle: HANDLE,
+    title: (usize, usize),
+    query: Option<QueryInformation>,
+    modules: &mut HashMap<usize, String>,
+) -> (String, String) {
+    if let Some(i) = SLOTS.iter().position(|s| s.tid.load(Relaxed) == tid as usize) {
+        let group = match SLOTS[i].role.load(Relaxed) {
+            WORKER => "recording threads",
+            RENDER => "render thread",
+            SUBMIT => "submit thread",
+            _ => "other title threads",
+        };
+        return (label_of(i, handle, title), group.into());
+    }
+    let name = description(handle);
+    if !name.is_empty() {
+        let group = name.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '-' | '_' | ' ' | '#'));
+        return (format!("\"{name}\" {tid}"), format!("\"{group}\""));
+    }
+    let mut start = 0usize;
+    if let Some(query) = query {
+        // SAFETY: our handle and value of the class's size.
+        unsafe { query(handle, START_ADDRESS, (&raw mut start).cast(), size_of::<usize>() as u32, std::ptr::null_mut()) };
+    }
+    let module = if start == 0 { "?".to_owned() } else { module_of(start, modules) };
+    (format!("{module} thread {tid}"), format!("unnamed threads from {module}"))
 }
 
 /// Whether the bytes before `at` end in a call instruction: `call rel32`,
@@ -757,19 +1043,7 @@ fn label_of(i: usize, handle: HANDLE, title: (usize, usize)) -> String {
         SUBMIT => "submit thread",
         _ => "title thread",
     };
-    let mut name = String::new();
-    if !handle.is_null() {
-        let mut text: *mut u16 = std::ptr::null_mut();
-        // SAFETY: our handle; the description is a NUL-ended string the
-        // call allocates with LocalAlloc, freed here.
-        unsafe {
-            if GetThreadDescription(handle, &mut text) >= 0 && !text.is_null() {
-                let len = (0..).take_while(|&k| *text.add(k) != 0).count();
-                name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-                LocalFree(text.cast());
-            }
-        }
-    }
+    let name = description(handle);
     let start = slot.start.load(Relaxed);
     let at = if (title.0..title.1).contains(&start) {
         format!("title+{:#x}", start - title.0)
@@ -780,22 +1054,12 @@ fn label_of(i: usize, handle: HANDLE, title: (usize, usize)) -> String {
     if name.is_empty() { format!("{role} {tid} ({at})") } else { format!("{role} {tid} \"{name}\" ({at})") }
 }
 
-/// The samples of one report and its rounds with the render thread
-/// between frames (`all`).
-struct Gap<'a> {
-    samples: &'a [Sample],
-    /// Rounds with the render thread between frames.
-    rounds: u64,
-    /// The last round of each such stretch (the render thread went on).
-    ends: &'a [u32],
-    handles: &'a [HANDLE; MOST],
-}
-
-/// Per thread sampled in the gap between frames (`all`): the share of the
-/// gap's rounds in which it ran (not in a wait), the share of gaps in whose
-/// last round it ran, and where it ran and waited.
-fn report_gap(
-    gap: &Gap<'_>,
+/// The title threads and the recording threads outside a task sampled in
+/// turn (`all`): per thread, how often it ran (not in a host wait), where,
+/// where between frames, and where it waited.
+fn report_turns(
+    samples: &[Sample],
+    handles: &[HANDLE; MOST],
     exe: (usize, usize),
     title: (usize, usize),
     labels: &mut HashMap<usize, String>,
@@ -804,70 +1068,52 @@ fn report_gap(
 ) {
     #[derive(Default)]
     struct Of {
+        n: u64,
         running: u64,
-        at_end: u64,
         ran: HashMap<String, u64>,
+        ran_between: HashMap<String, u64>,
         waited: HashMap<String, u64>,
     }
-    if gap.rounds == 0 {
-        return;
-    }
-    let ends: std::collections::HashSet<u32> = gap.ends.iter().copied().collect();
     let mut per: HashMap<usize, Of> = HashMap::new();
-    for s in gap.samples.iter().filter(|s| s.gap && s.role != RENDER) {
+    for s in samples.iter().filter(|s| s.role == OTHER || s.role == OUT_OF_TASK) {
         let of = per.entry(usize::from(s.slot)).or_default();
+        of.n += 1;
         let (_, place) = place_of(s, exe, title, modules, names);
         if waiting(s, exe, title, names) {
             *of.waited.entry(place).or_default() += 1;
         } else {
             of.running += 1;
-            of.at_end += u64::from(ends.contains(&s.round));
+            if s.part == BETWEEN_FRAMES {
+                *of.ran_between.entry(place.clone()).or_default() += 1;
+            }
             *of.ran.entry(place).or_default() += 1;
         }
     }
-    let mut label = |i: usize| {
-        labels.entry(i).or_insert_with(|| label_of(i, gap.handles[i], title)).clone()
-    };
-    let rounds = gap.rounds as f64;
-    let frames = gap.ends.len().max(1) as f64;
-    let mut order: Vec<(usize, &Of)> = per.iter().map(|(&i, of)| (i, of)).collect();
-    order.sort_by(|a, b| b.1.running.cmp(&a.1.running));
-    let running = order
-        .iter()
-        .take(12)
-        .map(|(i, of)| format!("{} {:.0}%", label(*i), 100.0 * of.running as f64 / rounds))
-        .collect::<Vec<_>>()
-        .join("; ");
-    tracing::info!(
-        "gap between frames sampled (LARP_SAMPLE_RECORDERS=all): {} rounds, {} gaps, {} threads ({} title threads without a slot); \
-         running in the gap's rounds: {running}",
-        gap.rounds,
-        gap.ends.len(),
-        per.len(),
-        FULL.load(Relaxed)
-    );
-    let mut by_end = order.clone();
-    by_end.sort_by(|a, b| b.1.at_end.cmp(&a.1.at_end));
-    let last = by_end
-        .iter()
-        .take(8)
-        .filter(|(_, of)| of.at_end > 0)
-        .map(|(i, of)| format!("{} {:.0}%", label(*i), 100.0 * of.at_end as f64 / frames))
-        .collect::<Vec<_>>()
-        .join("; ");
-    tracing::info!("gap between frames: running in its last round before phase 62 (share of the gaps): {last}");
+    if per.is_empty() {
+        return;
+    }
     let top = |map: &HashMap<String, u64>, k: usize| {
         let total = map.values().sum::<u64>().max(1) as f64;
         let mut v: Vec<_> = map.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1));
         v.into_iter().take(k).map(|(name, c)| format!("{name} {:.1}%", 100.0 * *c as f64 / total)).collect::<Vec<_>>().join("; ")
     };
-    for (i, of) in order.iter().take(6).filter(|(_, of)| of.running as f64 >= 0.05 * rounds) {
+    let mut order: Vec<(usize, &Of)> = per.iter().map(|(&i, of)| (i, of)).collect();
+    order.sort_by(|a, b| b.1.running.cmp(&a.1.running));
+    tracing::info!(
+        "title threads sampled in turn (LARP_SAMPLE_RECORDERS=all): {} threads, {} samples ({} title threads without a slot)",
+        per.len(),
+        per.values().map(|of| of.n).sum::<u64>(),
+        FULL.load(Relaxed)
+    );
+    for (i, of) in order.iter().take(10).filter(|(_, of)| of.running > 0) {
+        let label = labels.entry(*i).or_insert_with(|| label_of(*i, handles[*i], title)).clone();
         tracing::info!(
-            "gap between frames, {}: running {:.0}% of the rounds; running in: {}; waiting in: {}",
-            label(*i),
-            100.0 * of.running as f64 / rounds,
+            "sampled in turn, {label}: {} samples, running {:.0}%; running in: {}; running between frames in: {}; waiting in: {}",
+            of.n,
+            100.0 * of.running as f64 / of.n as f64,
             top(&of.ran, 12),
+            top(&of.ran_between, 6),
             top(&of.waited, 4)
         );
     }
