@@ -1,12 +1,16 @@
 # KNOBI fork: performance findings and open work
 
-State: 2026-12-16, branch `fork` at `5baedb5` (upstream v0.7.6 = `0f331e0` + our commits).
+State: 2026-12-16, branch `fork` at `b8b77e9` (upstream v0.7.6 = `0f331e0` + our commits).
 Written so that several agents can work on separate leads at the same time. Each lead in
 [section 8](#8-open-leads-as-agent-tasks) is a self-contained task card.
 
 Goal of the user: **60 stable real fps with good 1% lows**, as little upscaling as possible,
-on the user's PC (below). Today: ~51–55 fps in the dense city through the launcher, sometimes 60;
-~49 fps with the Tracy build (profiler costs ~5–10 fps).
+on the user's PC (below). Today: ~51–55 fps in the dense city through the launcher (release `651c9b6`), sometimes 60;
+~52 fps with the Tracy build at `5baedb5` (profiler costs ~5–10 fps).
+
+See also the frame-structure analysis by a parallel session (memory note `frame-lockstep-findings`, scripts in
+`.local\perfdata\frame-analysis\`): the title runs CPU recording and GPU in lockstep (phase 64 = render thread waits
+for the GPU to finish the presented frame), so "GPU 74% busy" does not mean CPU-bound alone.
 
 ---
 
@@ -46,6 +50,7 @@ on the user's PC (below). Today: ~51–55 fps in the dense city through the laun
 
 | Commit | What |
 |---|---|
+| `b8b77e9` | Opt-in `LARP_GLOBAL_TABLE_LOCK=block` (a lock per global block; warns if two blocks share a table or nest); `profile.ps1 -TableLock block` |
 | `5baedb5` | Unused placeholder host lists go to the idle pool instead of being destroyed; counters for host list drops and global table waits (same block / other block / nested) |
 | `ac5e097` | Address tables `TARGETS_AT`/`ADDRESSED` Mutex→RwLock; `texevents::left` lookup only in diagnostics builds; Tracy zones around the global table lock |
 | `651c9b6` | Unkept host lists dropped on thread `larp-list-reaper`; shape hash once per view, 2 words/round, thread cache before global index |
@@ -256,6 +261,7 @@ Not present in the city. See lead E.
 | Host lists dropped off-thread (`651c9b6`) | `DestroyAllocation2` on recording threads 4.8% → 0.2% |
 | Shape hash/lookup (`651c9b6`) | 3.5% → 1.2%; with the above: records-phase time 60.8 → 56.3 ms/frame, 47.0 → 49.1 fps; launcher ~50 → 51–55 |
 | Address tables RwLock, `left` diagnostics-only (`ac5e097`) | no measurable change (city 49.1 → 49.5 fps, `fix2.tracy`) |
+| Unused placeholder host lists pooled (`5baedb5`) | churn 63 → 0 per frame; city 49.5 → 52.5 fps (`fix4.tracy`) |
 | 5 recording threads (title async compute on) | GPU busy −10 pts, FPS 46.5 → 44.0, 1% low 26.8 → 29.2: no gain |
 | 8 recording threads | 46.5 fps, threads only 50–57% busy: no gain |
 | `LARP_JOIN_WAKE=1` (#79) | no FPS change; fewer >65 ms hitches (7 → 3), likely chance |
@@ -286,7 +292,8 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
 
 ### A. Host list churn: ~43 made and ~58 dropped per frame — **high value, low-medium risk**
 
-- **Status:** first fix in `5baedb5` (unused placeholders are pooled; log line `host lists let go so far: ...` counts the reasons). Measure with the next run; if `dropped as recorded and not run` stays high, find those lists.
+- **Result (`fix4.tracy`, `5baedb5`): solved.** `host list made`/`dropped` 63/frame → 0; log: 610k unused placeholders kept, 269 dropped as recorded and not run, 0 pool full. City 49.5 → 52.5 fps, median 19.6 → 17.6 ms, 1% low 26.0 → 28.1, recording 56.1 → 51.8 ms/frame (routes differ a bit).
+- **Was:** first fix in `5baedb5` (unused placeholders are pooled; log line `host lists let go so far: ...` counts the reasons). Measure with the next run; if `dropped as recorded and not run` stays high, find those lists.
 - **Facts (`fix2.tracy`):** ~63 made and ~63 dropped per frame in the city, 69 while driving (reaper 27 ms/frame). Earlier: `host list made` 42.6/frame (16 µs each, on whichever thread needs a list; thread not checked), `host list: dropped off the title's
   thread` 58.1/frame (165 µs each). The idle pool (`IDLE`, `IDLE_MOST = (1024 lists, 256 MiB)` in
   `crates/larp-gpu/src/list.rs`) should make both near zero. A list is dropped in `impl Drop for HostLease` when it did not run
@@ -306,6 +313,8 @@ Ranked by expected value for "60 fps + good 1% lows". Each card: goal, where, ho
 - **Why one lock:** rewrites take table locks lazily in any order, and a block's setter may bind another block
   (`GLOBAL_TABLE_INSIDE`). Two concurrent rewrites could deadlock.
 - **Measured (`fix2.tracy`):** waiting for another thread's rewrite 12.6×/frame, 627 µs mean = **7.9 ms/frame of thread time** (9.3 while driving); the rewrites themselves 40/frame × 81 µs = 3.3 ms/frame; waiting for translating draws ~0 (0.2 µs). So the holder's time is the title's rewrite (which includes our descriptor work), not our translators. `5baedb5` logs `global tables: ... (N for the same block, M for another block); K binds of an unwritten block inside a rewrite` every 2048 first binds: if M is large and K is 0, a lock per block is likely safe and worth it.
+- **Counted (`fix4`, `5baedb5`):** 340k first binds, 109k waited: 33.8k for the same block, 75.4k for another block; **0 nested**. Waits 6.1 ms/frame.
+- **Next (`b8b77e9`):** `LARP_GLOBAL_TABLE_LOCK=block` (`profile.ps1 -TableLock block`), A/B against the default. Watch the log for the two warnings (shared table, nested rewrite) and for wrong textures.
 - **Before that:** read `fix2.tracy` (built with `ac5e097`): zones `global tables: another thread's rewrite waited for`,
   `global tables: the title rewrites a block's table`, `global tables: a table's draws being translated leave`.
   If most of the hold time is the last zone, shorten that (e.g. fewer lanes, or not waiting for draws of other frame halves)
