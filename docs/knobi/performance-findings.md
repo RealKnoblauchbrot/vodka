@@ -206,6 +206,14 @@ on the reaper 13 → 27 ms/frame, submission `execute_late: join the line` 5.5 �
 
 ### 4.5 The frame as one chain: CPU and GPU in lockstep
 
+> **Correction (end of 2026-12-16):** `fix1`, `fix2`, `fix4`, `lockA`, `lockB` all ran with the stopping sampler
+> (`LARP_SAMPLE_RECORDERS`), which inflates phase 64. Without it (`thin1`, city 80–150 s, 3316 frames, `frames.py`):
+> frame 21.1 ms = phase 62 0.68 + dispatch 0.15 + **worker window 16.4** (worker busy 77.8 ms/frame, 80% packed,
+> longest task 8.8) + tail 0.78 + **phase 64 1.18 (median 0.23, p90 4.2)** + gap 1.94. So in the dense city the
+> frame is mostly the recording window (CPU-bound, as lead K's A/B concluded); the GPU wait is small on average and
+> matters in some frames only. The table and the lockstep bullets below describe sampler runs: shares and the
+> mechanism hold, the phase 64 and GPU-idle sizes do not.
+
 Per-frame split of the render thread's loop (Tracy: render thread = the one recording phases 62/64; scripts in
 `.local\perfdata\frame-analysis\`, `frames.py`, `p64gpu.py`, `lockstep.py`, `idlesub.py`):
 
