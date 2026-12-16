@@ -574,14 +574,14 @@ impl Drop for HostLease {
         let ran = *self.ran.get_mut();
         let sent = *self.sent.get_mut();
         debug_assert!(ran || !sent, "submitted host dropped before recycle");
-        if !ran && (sent || !*self.reclaimable.get_mut()) {
-            return;
-        }
         let Some(host) = self.host.take() else { return };
+        if !ran && (sent || !*self.reclaimable.get_mut()) {
+            return reap(host);
+        }
         if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-            return;
+            return reap(host);
         }
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
@@ -609,9 +609,53 @@ impl Drop for HostLease {
                 IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
             }
         } else {
+            drop(idle);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            reap(host);
         }
+    }
+}
+
+/// A host list on its way to [`reap`]'s thread.
+struct Doomed(#[allow(dead_code)] crate::host::HostList);
+
+// SAFETY: D3D12 objects are free-threaded, and a doomed list is touched by
+// nobody but the thread that drops it.
+unsafe impl Send for Doomed {}
+
+/// Drops a host list that is not kept ([`HostLease`]) on a thread of its
+/// own, not on the thread that let it go. Freeing a list is the graphics
+/// kernel's work (its allocators, its upload and argument buffers, each an
+/// allocation the kernel unmaps), and the last holder is often one of the
+/// title's recording threads: one run sampled 4.8% of their time in
+/// `D3DKMTDestroyAllocation2` under a list dropped here. Nothing the title
+/// waits for is in the drop: the list has run or never will, and what it
+/// holds goes back to pools that any thread may fill. If the thread cannot
+/// be started, the list is dropped where it is, as before.
+fn reap(host: crate::host::HostList) {
+    static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Doomed>>> = std::sync::OnceLock::new();
+    let sender = REAPER.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Doomed>();
+        std::thread::Builder::new()
+            .name("larp-list-reaper".into())
+            .spawn(move || {
+                larp_tracy::thread_name("larp-list-reaper");
+                while let Ok(doomed) = receive.recv() {
+                    let _zone = larp_tracy::zone!("host list: dropped off the title's thread");
+                    drop(doomed);
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    match sender {
+        Some(send) => {
+            if let Err(std::sync::mpsc::SendError(doomed)) = send.send(Doomed(host)) {
+                drop(doomed);
+            }
+        }
+        None => drop(host),
     }
 }
 
