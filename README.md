@@ -1,5 +1,12 @@
 # VODKA
 
+> [!WARNING]
+> **Unofficial personal fork, no support.** This repository is a personal fork of [skuza-oss/vodka](https://github.com/skuza-oss/vodka) with my own changes. It is shared as-is, without warranty. I give no support for it: no help with setup, crashes, bugs or questions. If something does not work, do not expect a fix or an answer from me.
+>
+> **Do not ask skuza or the VODKA community about this fork either.** They did not make these changes and do not support them. Do not report problems with these builds on their issue tracker, Fluxer server or other channels. Reproduce a problem on an [official VODKA release](https://github.com/skuza-oss/vodka/releases) first, and report it there only if it also happens on that release.
+>
+> The rest of this README is upstream's and describes official VODKA. Its community and support links are for the official releases, not for this fork.
+
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
