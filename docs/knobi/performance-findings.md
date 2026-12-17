@@ -418,6 +418,33 @@ stopping sampler. Scripts: `agg41.py`, `win41.py`, `fitdraws.py` (new: ms/frame 
   thread (stack bottom `title+0x2215eca`, the common start routine), 2 s into boot. First of its kind in
   `crashes.log`. Possibly the lower cap changes boot timing (inferred, n = 1). **Kept the default +1.**
 
+#### 4.6.3 Translators by source line (2026-12-17)
+
+Source: log `20261217-010109` (2026-12-17 00:01–00:06 UTC, 58 city windows, 6908 draws/frame, 368k translator
+samples), `.\.local\profile.ps1 -NoCardTimes -NoProfiler -SampleXlate`, build `knobi="89dfa2e"` (line report added
+there). Script: `python .local\perfdatarame-analysisgg42.py <log> 30`. Shares measured; ms/frame = share ×
+the translators' 58.7 ms CPU (inferred: samples ∝ CPU; this run stops the translators, its FPS is not comparable).
+
+- Function shares repeat 4.6.1 within 0.1 point (bind 12.2%, stage_lists 8.5%, promoted_table_view_slot 6.7%).
+- **The line profile is flat.** One concentrated place: `stage_lists` @ `draw.rs:9165`, **5.0% of running samples
+  ≈ 2.95 ms/frame**: the call `self.try_stand(... state.stand(...))`, i.e. the inlined rebuild of a descriptor
+  table's standing list (`State::stand`, `draw.rs` ~l.9425) when the list of the table does not stand for this host
+  list / live serial / heap / table writes. With its closures (`stand::closure$2` @ 9484 = `bind_record`, reading the
+  title's 32-byte descriptor records, 1.1 ms; `closure$6` @ 9697/9703 = per-entry `work`, 0.55 ms) **`stand` ≈ 4.5–5
+  ms/frame**. Every other line ≤ 1.7% (≤ 1 ms): `promoted_bundle_slot` @ 8500 (`finish_bundle`) 1.0 ms,
+  `promoted_table_view_slot` @ 8789 (`stage::take`) 0.7 / @ 8682 0.6, `execute_indirect` @ 11124 0.7, `bind`
+  spread over ~15 lines of 0.15–0.65 ms each, `descriptor::stage::{quick,take_entry,take_placed}` 0.5–0.6 each,
+  mimalloc ~0.6.
+- **Reading:** translation CPU is the per-draw cost of many small steps, not one hot spot. Single code cuts give
+  ≤ 1–5 ms of translator CPU each, i.e. ≤ ~2% of the frame's 224 ms CPU (inferred: frame time scales with CPU
+  only partly). The largest candidate is fewer `stand` rebuilds (why a table's list does not stand: new host list,
+  live serial, table writes). Its reasons are counted only in diagnostics builds (`tablefill::N::{Found, Worked,
+  Built*}`), which do not run at game speed.
+- **Budget view (inferred from 4.6–4.6.3):** VODKA owns ~80 of ~224 ms CPU per frame (translators ~55–59, submit
+  ~7–11, recording-thread share ~6, heap feed ≤ 5); the title ~140. Halving all translator CPU would free ~12% of
+  the CPU. 47 → 60 fps needs ~22% less frame time. Fitted cost of draws (`fitdraws.py`, log `20261217-004220`):
+  ~1.8 ms per 1000 draws/frame, so **title settings that cut draws (lead D) are the cheapest large lever**.
+
 ---
 
 ## 5. Where the GPU time goes
