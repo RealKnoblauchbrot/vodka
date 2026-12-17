@@ -453,6 +453,23 @@ the translators' 58.7 ms CPU (inferred: samples ∝ CPU; this run stops the tran
   the CPU. 47 → 60 fps needs ~22% less frame time. Fitted cost of draws (`fitdraws.py`, log `20261217-004220`):
   ~1.8 ms per 1000 draws/frame, so **title settings that cut draws (lead D) are the cheapest large lever**.
 
+#### 4.6.4 FPS model: frame ≈ CPU per frame ÷ busy hardware threads (2026-12-17)
+
+Source: the v4.1 `CPU by thread` lines of logs `20261217-004220` (A), `20261217-004645` (B), `20261216-233028`
+(cpu run): 42 city windows of 10 s (≥ 3000 draws, ≤ 59 fps). Computed in `.local\perftools\costmap.py` (what-if
+card of `costmap.html`).
+
+- **Measured:** busy hardware threads stay at 10.6 ± 0.6 (A), 10.2 ± 0.3 (B), 10.5 ± 0.3 (cpu run) while frames vary
+  18–31 ms: the CPU is saturated at any load. So frame ≈ CPU / 10.58 (k from A). Prediction vs measurement per
+  window: A −0.1% (mean abs 3.3%), B −3.8% (3.8%), cpu run −1.1% (1.6%).
+- **Measured fit:** CPU per frame = 137 + 13.6 ms per 1000 draws/frame (r = 0.66).
+- **Estimates (inferred from the model, A's groups, ~6500 draws):** today 21.3 ms = 47.0 fps (measured 46.8).
+  Translators −50% (−27.5 ms CPU) → ~53 fps; translators + submit thread −30% → ~51 fps; 1000 fewer draws → ~50 fps.
+  **60 fps needs CPU ≤ ~176 ms/frame, ~49 ms less than now** (≈ 22%), and the GPU floor (GPU work per frame +
+  the render thread's own time, ~15 + 1.5 ms assumed from section 4.5's sampler runs, not fitted) caps it near 60.
+- **Limits:** assumes freed CPU goes to the frame's chains (the priority A/B showed the title's job pool can take
+  it instead); serial limits (submit thread ~11 ms CPU) and the GPU floor are not fitted; valid near today's load.
+
 ---
 
 ## 5. Where the GPU time goes
