@@ -5,6 +5,8 @@
 >
 > **Do not ask skuza or the VODKA community about this fork either.** They did not make these changes and do not support them. Do not report problems with these builds on their issue tracker, Fluxer server or other channels. Reproduce a problem on an [official VODKA release](https://github.com/skuza-oss/vodka/releases) first, and report it there only if it also happens on that release.
 >
+> **What this fork changes compared with upstream:** see [FORK.md](FORK.md). Fork builds are on this repository's [Releases](../../releases) page.
+>
 > The rest of this README is upstream's and describes official VODKA. Its community and support links are for the official releases, not for this fork.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
