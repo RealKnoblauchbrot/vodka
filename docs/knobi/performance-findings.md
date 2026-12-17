@@ -532,6 +532,7 @@ Not present in the city. See lead E.
 | 8 recording threads | 46.5 fps, threads only 50–57% busy: no gain |
 | `LARP_JOIN_WAKE=1` (#79) | no FPS change; fewer >65 ms hitches (7 → 3), likely chance |
 | `LARP_WAIT_SPIN_US=50` | no gain; one city flicker seen → keep off |
+| `LARP_SKIP_YIELDS=1` (title's yield-once `Sleep(0)` at +0x986b03/+0x32b59a8, guard title+0x11fa20) | 3.7 ms/frame asleep → 0, but fit at 6500 draws 21.72 → 22.23 ms, CPU 239 → 250 ms/frame (title job threads took the time); logs `20261217-132734` / `-133226` → keep off |
 | #78 `LARP_KEEP_SRV_LAYOUT` (vodka-rdna) | not ported: title barriers cost only 0.09 ms/frame GPU; hang risk on RDNA4 |
 | "list reset costs a core" | wrong; it was profiler overhead (card zones) |
 | SMT | already on |
