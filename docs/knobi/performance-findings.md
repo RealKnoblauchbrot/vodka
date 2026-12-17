@@ -110,6 +110,14 @@ $X -m T.tracy                # messages
 Frames: count events of zone `the title's present` (`-u -c -f "the title's present"`). Title phases are zones
 `title records phase <n>[: name]`. Per-event exports can be hundreds of MB: stream them.
 
+### Cost map (all measurements in one sortable page)
+
+`python .local\perftools\costmap.py` writes `.local\perfdata\costmap.html` (search, sort, filter by category; each row
+names its run, build and whether it is measured or inferred; source links open VS Code at the file and line) and
+`costmap.csv` for Excel. It collects Tracy zones (with their source lines), title phases and GPU zones from `thin1`,
+CPU by thread, translator functions/lines, the heap feed meter and sampler v3 places from the logs named in its
+`SOURCES`; update those after new runs.
+
 ### The recording-thread sampler (`crates/larp-gpu/src/recsample.rs`)
 
 Every ~1 ms it suspends each title recording thread that is inside a task (`lpt_exec_task` in
