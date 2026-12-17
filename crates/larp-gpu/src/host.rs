@@ -2064,8 +2064,19 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let host = host();
     // SAFETY: a plain query.
     let reason = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err());
-    finish_failure(host, failure_details(what.to_string(), reason, String::new))
+    // Whoever finds the removal first ends the run, often a thread that
+    // knows no lists (a list reset, the relay's fence check): the
+    // device-removed data is read here then, or no report ever has it.
+    let dred = || match host {
+        Some(h) if !DRED_SAID.load(Ordering::Relaxed) => h.removal_data(&[]),
+        _ => String::new(),
+    };
+    finish_failure(host, failure_details(what.to_string(), reason, dred))
 }
+
+/// Whether a failure's text has the device-removed data already
+/// ([`Host::removal_data`]).
+static DRED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn failure_details(
     mut text: String, reason: Option<impl std::fmt::Display>, context: impl FnOnce() -> String,
@@ -8785,8 +8796,21 @@ fn relay_worker() {
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let Some(n) = landable(&fences, completed) else {
+                    // The card stood in one of the line's flights: their
+                    // lists name what the stopped ones ran.
+                    let runs: Vec<&HostList> = line
+                        .line
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(flight) => Some(flight),
+                            _ => None,
+                        })
+                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                        .collect();
+                    let dred = host.removal_data(&runs);
+                    drop(runs);
                     drop(line);
-                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                    fail(format_args!("device removed while checking relay fences ({completed:?}){dred}"));
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -13722,6 +13746,7 @@ impl Host {
     /// "unsupported" (0x887A0004) for the breadcrumbs then means only that
     /// none were recorded.
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        DRED_SAID.store(true, Ordering::Relaxed);
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return missing_dred(dred_hw_on()).to_owned();
